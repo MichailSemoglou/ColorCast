@@ -10,14 +10,18 @@ def apply_curve(
     curve_type: Literal["linear", "s-curve", "contrast"] = "linear",
 ) -> np.ndarray:
     """
-    Apply tone curve to values.
+    Apply a tone curve to input values.
 
     Args:
-        values: Input values (typically in range [0, 1])
+        values: Input values (typically in range [0, 1]). The ``contrast``
+            curve clips values to [0, 1] before applying the adjustment.
         curve_type: Type of curve to apply ('linear', 's-curve', 'contrast')
 
     Returns:
-        Values with curve applied
+        Values with the curve applied.
+
+    Raises:
+        ValueError: If ``curve_type`` is not recognized.
     """
     if curve_type == "linear":
         return values
@@ -25,7 +29,11 @@ def apply_curve(
         # S-curve for smooth midtone enhancement
         return 0.5 + 0.5 * np.sin(np.pi * (values - 0.5))
     elif curve_type == "contrast":
-        # Power curve for increased contrast
-        return np.power(values, 0.8)
+        # Linear contrast stretch around mid-gray: shadows darken,
+        # highlights brighten, and 0.5 stays fixed. Clipping the input
+        # first keeps negative values from producing NaNs and pins the
+        # output to [0, 1].
+        clipped = np.clip(values, 0.0, 1.0)
+        return np.clip((clipped - 0.5) * 1.5 + 0.5, 0.0, 1.0)
     else:
         raise ValueError(f"Unknown curve type: {curve_type}")

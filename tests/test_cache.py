@@ -3,6 +3,7 @@
 import threading
 
 import numpy as np
+import pytest
 
 from colorcast.processing.cache import StyleTransferCache
 
@@ -16,6 +17,14 @@ class TestStyleTransferCache:
 
         assert cache.size() == 0
         assert cache.max_size == 5
+
+    def test_cache_max_size_must_be_positive(self):
+        """A non-positive max_size is rejected at construction."""
+        with pytest.raises(ValueError, match="max_size"):
+            StyleTransferCache(max_size=0)
+
+        with pytest.raises(ValueError, match="max_size"):
+            StyleTransferCache(max_size=-1)
 
     def test_cache_get_miss(self):
         """Test cache miss returns None."""
@@ -208,6 +217,20 @@ class TestStyleTransferCache:
         assert cache.get(c1, style, "histogram") is not None
         assert cache.get(c2, style, "histogram") is None
         assert cache.get(c3, style, "histogram") is not None
+
+    def test_contains_checks_generated_key(self):
+        """Membership testing uses the same key derivation as set and get."""
+        cache = StyleTransferCache(max_size=5)
+        content = np.zeros((4, 4, 3), dtype=np.float32)
+        style = np.ones((4, 4, 3), dtype=np.float32)
+        styled = np.full((4, 4, 3), 0.5, dtype=np.float32)
+        key = cache.generate_key(content, style, "histogram")
+
+        assert key not in cache
+        cache.set(content, style, "histogram", styled)
+        assert key in cache
+        cache.clear()
+        assert key not in cache
 
     def test_cache_reference_free_method(self):
         """A None style produces a style-independent cache key."""

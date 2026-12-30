@@ -25,7 +25,12 @@ class StyleTransferCache:
 
         Args:
             max_size: Maximum number of styled images to cache
+
+        Raises:
+            ValueError: If ``max_size`` is less than 1
         """
+        if max_size < 1:
+            raise ValueError(f"max_size must be at least 1, got {max_size}")
         self.max_size = max_size
         self.cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.hits = 0
@@ -194,7 +199,8 @@ class StyleTransferCache:
         Returns:
             Number of cached images
         """
-        return len(self.cache)
+        with self._lock:
+            return len(self.cache)
 
     def stats(self) -> dict:
         """
@@ -203,15 +209,17 @@ class StyleTransferCache:
         Returns:
             Dictionary with cache statistics (hits, misses, size)
         """
-        return {
-            "hits": self.hits,
-            "misses": self.misses,
-            "size": len(self.cache),
-        }
+        with self._lock:
+            return {
+                "hits": self.hits,
+                "misses": self.misses,
+                "size": len(self.cache),
+            }
 
     def __contains__(self, key: str) -> bool:
-        """Check if key is in cache."""
-        return key in self.cache
+        """Check if key is in cache while holding the cache lock."""
+        with self._lock:
+            return key in self.cache
 
     def get_or_compute(
         self,
@@ -249,4 +257,5 @@ class StyleTransferCache:
             return value
 
 
+#: Public alias for StyleTransferCache; colorcast.processing.registry imports this name.
 LRUCache = StyleTransferCache

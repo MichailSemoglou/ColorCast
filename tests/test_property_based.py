@@ -11,8 +11,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra.numpy import arrays
 
-from colorcast.processing.blending import blend_images
-from colorcast.processing.transfer_methods import (
+from colorcast import (
+    apply_curve,
+    blend_images,
     color_transfer_meanstd,
     lut_transfer_with_curve,
     match_histograms_multichannel,
@@ -23,13 +24,30 @@ from colorcast.processing.transfer_methods import (
 custom_settings = settings(
     suppress_health_check=[HealthCheck.data_too_large],
     max_examples=50,  # Reduce examples for faster testing
+    derandomize=True,
 )
 
 # Alias functions to more descriptive names for tests
 histogram_matching = match_histograms_multichannel
 mean_std_transfer = color_transfer_meanstd
-lab_transfer = lut_transfer_with_curve
+lut_transfer = lut_transfer_with_curve
 selective_transfer = selective_color_transfer
+
+
+def _rank_to_unit_interval(image: np.ndarray) -> np.ndarray:
+    """Return the pixel ranks of an image spread evenly over (0, 1).
+
+    Histogram matching maps every tied source value to a single output
+    value, so an image with heavy ties cannot serve as the input of a
+    testable matching property. Hypothesis float arrays are tie-heavy by
+    design, so the drawn values are only used to rank the pixels. The
+    spatial arrangement still comes from the drawn image.
+    """
+    flat = image.ravel()
+    order = np.argsort(flat, kind="stable")
+    ranks = np.empty(flat.size, dtype=np.float64)
+    ranks[order] = np.arange(flat.size, dtype=np.float64)
+    return ((ranks + 0.5) / flat.size).reshape(image.shape)
 
 
 class TestHistogramMatchingProperties:
@@ -39,12 +57,12 @@ class TestHistogramMatchingProperties:
         source=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
     )
     @settings(custom_settings)
@@ -52,66 +70,78 @@ class TestHistogramMatchingProperties:
         """Histogram matching should preserve image shape."""
         result = histogram_matching(source, reference)
         assert result.shape == source.shape
+        assert result.dtype == np.float32
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
     )
     @settings(custom_settings)
     def test_values_in_valid_range(self, source, reference):
-        """Result values should be in valid range [0, 255]."""
+        """Result values should be in valid range [0, 1]."""
         result = histogram_matching(source, reference)
-        assert np.all(result >= 0)
-        assert np.all(result <= 255)
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
+        shape=st.one_of(st.floats(0.4, 0.66), st.floats(1.5, 2.5)),
     )
     @settings(custom_settings)
-    def test_same_histogram_as_reference(self, source, reference):
-        """Result histogram should match reference histogram approximately.
+    def test_same_histogram_as_reference(self, source, reference, shape):
+        """Result histogram should match the reference histogram.
 
-        Note: This is a property-based test that verifies the algorithm
-        is working correctly. Due to the discrete nature of digital images
-        and quantization in histogram matching, perfect matches are not
-        always possible or expected. We use a relaxed tolerance to account
-        for this.
+        The source is rank-transformed to a tie-free continuous-tone
+        image, and the reference to a continuous-tone image with a
+        non-uniform gamma-shaped distribution in [0.05, 0.95]. A natural
+        drawn reference cannot be used: Hypothesis float arrays are
+        tie-heavy and cluster at subnormal or float32-adjacent values,
+        and histogram matching interpolates linearly between reference
+        quantiles, so a correct match then legitimately diverges from
+        the reference CDF (between support points, and through float32
+        rounding of the interpolated ramp). The shaped reference has 2500
+        distinct, float32-resolvable values per channel, so a correct
+        match reproduces its CDF almost exactly.
+
+        The empirical CDFs are compared at the reference's own values.
+        The 0.02 bound is calibrated, not arbitrary: a correct match
+        agrees up to the rank resolution (about 2 in 2500 pixels), while
+        an implementation that returns the source unchanged or matches
+        to a differently shaped reference leaves a CDF gap of at least
+        0.12 anywhere in the drawn shape range.
         """
+        source = _rank_to_unit_interval(source)
+        reference = 0.05 + 0.9 * _rank_to_unit_interval(reference) ** shape
+
         result = histogram_matching(source, reference)
 
-        # Calculate histograms for each channel
-        ref_hist = [np.histogram(reference[:, :, i], bins=256, range=(0, 256))[0] for i in range(3)]
-        result_hist = [np.histogram(result[:, :, i], bins=256, range=(0, 256))[0] for i in range(3)]
-
-        for ref_h, res_h in zip(ref_hist, result_hist, strict=False):
-            ref_sum = ref_h.sum()
-            result_sum = res_h.sum()
-            if ref_sum == 0 and result_sum == 0:
-                continue  # Both empty, skip
-
-            ref_cdf = np.cumsum(ref_h) / max(ref_sum, 1e-10)
-            result_cdf = np.cumsum(res_h) / max(result_sum, 1e-10)
-
-            # Check CDFs match reasonably (allow for quantization errors)
-            # Increase atol to handle edge cases with sparse histograms
-            assert np.allclose(ref_cdf, result_cdf, rtol=0.3, atol=1.0)
+        # The library normalizes inputs to float32; compare on that grid.
+        reference32 = reference.astype(np.float32)
+        for i in range(3):
+            ref_sorted = np.sort(reference32[:, :, i].ravel())
+            result_sorted = np.sort(result[:, :, i].ravel())
+            n = ref_sorted.size
+            ref_cdf = np.searchsorted(ref_sorted, ref_sorted, side="right") / n
+            result_cdf = np.searchsorted(result_sorted, ref_sorted, side="right") / n
+            cdf_gap = float(np.max(np.abs(ref_cdf - result_cdf)))
+            assert cdf_gap <= 0.02
 
 
 class TestMeanStdTransferProperties:
@@ -121,12 +151,12 @@ class TestMeanStdTransferProperties:
         source=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
     )
     @settings(custom_settings)
@@ -134,70 +164,77 @@ class TestMeanStdTransferProperties:
         """Mean/std transfer should preserve image shape."""
         result = mean_std_transfer(source, reference)
         assert result.shape == source.shape
+        assert result.dtype == np.float32
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
     )
     @settings(custom_settings)
     def test_values_in_valid_range(self, source, reference):
-        """Result values should be in valid range [0, 255]."""
+        """Result values should be in valid range [0, 1]."""
         result = mean_std_transfer(source, reference)
-        # May have slight overflow due to std transfer, clip to [0, 255]
-        assert np.all(result >= -1.0)  # Allow small negative due to numerical issues
-        assert np.all(result <= 256.0)  # Allow small overflow due to numerical issues
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
     )
     @settings(custom_settings)
     def test_matches_reference_statistics(self, source, reference):
-        """Result should have similar mean and std as reference.
+        """Result should have similar mean and std as the reference.
 
-        Note: This test verifies that the mean/std transfer algorithm is
-        working correctly. Due to numerical precision and clipping
-        operation (which clips values to [0,1]), perfect matches are not
-        always possible, especially for distributions with high variance or
-        extreme values.
+        The reference is contracted toward 0.5 before the transfer so
+        that its statistics differ from the source statistics. Without
+        this step both images are drawn from the same distribution and
+        an implementation that ignores the reference would pass.
 
-        We skip degenerate cases where source has very low variance
-        (std < 0.1) as the transfer is not meaningful in those cases.
-        In a degenerate case with all zeros, the result will also be all zeros
-        regardless of the reference statistics, which is mathematically correct.
+        A channel is only checked in the contraction regime
+        (source_std >= ref_std). When the transfer expands the dynamic
+        range the result is clipped to [0, 1], and the clipped result
+        cannot reproduce the reference spread. Degenerate references
+        (std < 0.01) are skipped as well.
+
+        The bounds are calibrated, not arbitrary: over 500 Hypothesis
+        examples the correct implementation deviates by at most 0.0003
+        (mean) and 0.012 (std), while an implementation that returns the
+        source unchanged misses the reference mean by more than 0.02 in
+        98 percent of the checked channels.
         """
+        # Contract toward 0.5; values stay in [0.375, 0.625].
+        reference = 0.5 + (reference - 0.5) * 0.25
         result = mean_std_transfer(source, reference)
 
-        # Only test if reference has meaningful variance and source has sufficient variance
         for i in range(3):
-            ref_std = np.std(reference[:, :, i])
-            source_std = np.std(source[:, :, i])
+            ref_std = float(np.std(reference[:, :, i]))
+            source_std = float(np.std(source[:, :, i]))
 
-            # Skip degenerate cases where transfer is not meaningful
-            if ref_std < 0.05 or source_std < 0.01:
+            if ref_std < 0.01 or source_std < ref_std:
                 continue
 
-            result_std = np.std(result[:, :, i])
-            # Allow more tolerance due to clipping and numerical precision
-            # The tolerance depends on the std value - higher std allows more error
-            tolerance = max(1.5, ref_std * 1.2)
-            assert abs(result_std - ref_std) < tolerance
+            ref_mean = float(np.mean(reference[:, :, i]))
+            result_mean = float(np.mean(result[:, :, i]))
+            result_std = float(np.std(result[:, :, i]))
+
+            assert abs(result_mean - ref_mean) <= 0.02
+            assert abs(result_std - ref_std) <= 0.05
 
 
 class TestLUTTransferProperties:
@@ -207,41 +244,42 @@ class TestLUTTransferProperties:
         source=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         method=st.sampled_from(["linear", "s-curve", "contrast"]),
     )
     @settings(custom_settings)
     def test_preserves_shape(self, source, reference, method):
         """LUT transfer should preserve image shape."""
-        result = lab_transfer(source, reference, curve_type=method)
+        result = lut_transfer(source, reference, curve_type=method)
         assert result.shape == source.shape
+        assert result.dtype == np.float32
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         method=st.sampled_from(["linear", "s-curve", "contrast"]),
     )
     @settings(custom_settings)
     def test_values_in_valid_range(self, source, reference, method):
-        """Result values should be in valid range [0, 255]."""
-        result = lab_transfer(source, reference, curve_type=method)
-        # LAB values can be negative, so we test after converting back to RGB range
-        # This is a simplified check - in practice, LAB values can be outside [0,255]
-        assert result.dtype in [np.float32, np.float64]
+        """Result values should be in valid range [0, 1]."""
+        result = lut_transfer(source, reference, curve_type=method)
+        assert result.dtype == np.float32
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
 
 
 class TestSelectiveTransferProperties:
@@ -251,12 +289,12 @@ class TestSelectiveTransferProperties:
         source=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(100, 100, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         transfer_mode=st.sampled_from(["shadows", "midtones", "highlights", "full"]),
     )
@@ -265,26 +303,27 @@ class TestSelectiveTransferProperties:
         """Selective transfer should preserve image shape."""
         result = selective_transfer(source, reference, mode=transfer_mode)
         assert result.shape == source.shape
+        assert result.dtype == np.float32
 
     @given(
         source=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         reference=arrays(
             np.float64,
             shape=(50, 50, 3),
-            elements=st.floats(0, 255, allow_nan=False, allow_infinity=False),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
         transfer_mode=st.sampled_from(["shadows", "midtones", "highlights", "full"]),
     )
     @settings(custom_settings)
     def test_values_in_valid_range(self, source, reference, transfer_mode):
-        """Result values should be in valid range."""
+        """Result values should be in valid range [0, 1]."""
         result = selective_transfer(source, reference, mode=transfer_mode)
-        assert np.all(result >= -1.0)  # Allow small negative
-        assert np.all(result <= 256.0)  # Allow small overflow
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
 
 
 class TestBlendingProperties:
@@ -296,14 +335,19 @@ class TestBlendingProperties:
             shape=(100, 100, 3),
             elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
+        modified=arrays(
+            np.float64,
+            shape=(100, 100, 3),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
+        ),
         intensity=st.floats(0, 1, allow_nan=False, allow_infinity=False),
     )
     @settings(custom_settings)
-    def test_preserves_shape(self, source, intensity):
+    def test_preserves_shape(self, source, modified, intensity):
         """Blending should preserve image shape."""
-        modified = source.copy()
         result = blend_images(source, modified, intensity)
         assert result.shape == source.shape
+        assert result.dtype == source.dtype
 
     @given(
         source=arrays(
@@ -311,12 +355,16 @@ class TestBlendingProperties:
             shape=(50, 50, 3),
             elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
         ),
+        modified=arrays(
+            np.float64,
+            shape=(50, 50, 3),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
+        ),
         intensity=st.floats(0, 1, allow_nan=False, allow_infinity=False),
     )
     @settings(custom_settings)
-    def test_values_in_valid_range(self, source, intensity):
+    def test_values_in_valid_range(self, source, modified, intensity):
         """Result values should be in valid range."""
-        modified = source.copy()
         result = blend_images(source, modified, intensity)
         assert np.all(result >= 0)
         assert np.all(result <= 1)
@@ -326,12 +374,16 @@ class TestBlendingProperties:
             np.float64,
             shape=(50, 50, 3),
             elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
-        )
+        ),
+        modified=arrays(
+            np.float64,
+            shape=(50, 50, 3),
+            elements=st.floats(0, 1, allow_nan=False, allow_infinity=False),
+        ),
     )
     @settings(custom_settings)
-    def test_zero_intensity_returns_source(self, source):
+    def test_zero_intensity_returns_source(self, source, modified):
         """Blending with intensity 0 should return source."""
-        modified = source.copy()
         result = blend_images(source, modified, intensity=0.0)
         np.testing.assert_array_equal(result, source)
 
@@ -366,6 +418,54 @@ class TestBlendingProperties:
             result = blend_images(source, modified, intensity)
             expected = source * (1 - intensity) + modified * intensity
             np.testing.assert_allclose(result, expected, rtol=1e-10)
+
+    @given(
+        source=arrays(
+            np.uint8,
+            shape=(20, 20, 3),
+            elements=st.integers(0, 255),
+        ),
+        modified=arrays(
+            np.uint8,
+            shape=(20, 20, 3),
+            elements=st.integers(0, 255),
+        ),
+        intensity=st.floats(0, 1, allow_nan=False, allow_infinity=False),
+    )
+    @settings(custom_settings)
+    def test_unsigned_integer_blending_normalizes_to_unit_range(self, source, modified, intensity):
+        """Unsigned integer blends should match normalized float blends."""
+        result = blend_images(source, modified, intensity)
+        expected = blend_images(
+            source.astype(np.float32) / 255.0,
+            modified.astype(np.float32) / 255.0,
+            intensity,
+        )
+        assert result.dtype == np.float32
+        assert result.shape == source.shape
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
+        np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+class TestCurveProperties:
+    """Tests for tone curve properties."""
+
+    @given(
+        values=arrays(
+            np.float64,
+            shape=(50, 50, 3),
+            elements=st.floats(-0.5, 1.5, allow_nan=False, allow_infinity=False),
+        )
+    )
+    @settings(custom_settings)
+    def test_contrast_curve_clips_to_unit_range(self, values):
+        """The contrast curve should clip inputs and outputs to [0, 1]."""
+        result = apply_curve(values, "contrast")
+        assert result.shape == values.shape
+        assert np.all(np.isfinite(result))
+        assert np.all(result >= 0.0)
+        assert np.all(result <= 1.0)
 
 
 if __name__ == "__main__":

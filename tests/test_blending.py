@@ -1,6 +1,7 @@
 """Tests for image blending."""
 
 import numpy as np
+import pytest
 
 from colorcast.processing.blending import blend_images
 
@@ -70,3 +71,49 @@ class TestBlending:
             result = blend_images(original, styled, intensity)
             assert result.shape == original.shape
             np.testing.assert_array_almost_equal(result, np.ones((100, 100, 3)) * intensity)
+
+    def test_blend_nan_intensity_raises(self):
+        """NaN intensity is rejected instead of producing a NaN image."""
+        original = np.random.rand(10, 10, 3)
+        styled = np.random.rand(10, 10, 3)
+
+        with pytest.raises(ValueError, match="intensity"):
+            blend_images(original, styled, float("nan"))
+
+    @pytest.mark.parametrize("bad_intensity", ["half", None, [0.5], 1 + 2j])
+    def test_blend_non_numeric_intensity_raises_value_error(self, bad_intensity):
+        """Non-numeric intensities raise ValueError instead of TypeError."""
+        original = np.random.rand(10, 10, 3)
+        styled = np.random.rand(10, 10, 3)
+
+        with pytest.raises(ValueError, match="intensity"):
+            blend_images(original, styled, bad_intensity)
+
+    def test_blend_uint8_inputs_are_normalized(self):
+        """Unsigned integer images are normalized to the zero-to-one range."""
+        original = np.zeros((4, 4, 3), dtype=np.uint8)
+        styled = np.full((4, 4, 3), 255, dtype=np.uint8)
+
+        result = blend_images(original, styled, 0.5)
+
+        assert result.dtype == np.float32
+        np.testing.assert_allclose(result, 0.5, atol=1e-6)
+
+    def test_blend_uint8_preserves_zero_and_full_intensity(self):
+        """Normalized uint8 inputs match the zero and one contract."""
+        original = np.full((4, 4, 3), 64, dtype=np.uint8)
+        styled = np.full((4, 4, 3), 192, dtype=np.uint8)
+
+        at_zero = blend_images(original, styled, 0.0)
+        at_full = blend_images(original, styled, 1.0)
+
+        np.testing.assert_allclose(at_zero, 64 / 255.0, atol=1e-6)
+        np.testing.assert_allclose(at_full, 192 / 255.0, atol=1e-6)
+
+    def test_blend_signed_integer_inputs_raise(self):
+        """Signed integer image inputs are rejected clearly."""
+        original = np.zeros((4, 4, 3), dtype=np.int16)
+        styled = np.ones((4, 4, 3), dtype=np.int16)
+
+        with pytest.raises(TypeError, match="Signed integer"):
+            blend_images(original, styled, 0.5)

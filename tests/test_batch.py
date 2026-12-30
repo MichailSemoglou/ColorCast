@@ -154,6 +154,74 @@ class TestBatchProcessor:
         # Should only process 2 JPG files
         assert len(results) == 2
 
+    def test_default_pattern_covers_common_image_formats(
+        self, tmp_path, sample_image, sample_style_image
+    ):
+        """Default discovery includes jpg, jpeg, and png files."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        names = ("image_1.jpg", "image_2.jpeg", "image_3.png")
+        for name in names:
+            save_image(sample_image, str(content_dir / name))
+        (content_dir / "notes.txt").write_text("not an image", encoding="utf-8")
+        save_image(sample_style_image, str(tmp_path / "style.jpg"))
+
+        processor = BatchProcessor(transfer_method=match_histograms_multichannel)
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=tmp_path / "style.jpg",
+            output_dir=output_dir,
+        )
+
+        assert len(results) == 3
+        assert {path.name for path in results} == {f"styled_{name}" for name in names}
+
+    def test_pattern_none_uses_default_patterns(self, tmp_path, sample_image, sample_style_image):
+        """pattern=None selects non-JPEG formats such as PNG."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+
+        save_image(sample_image, str(content_dir / "image.png"))
+        save_image(sample_style_image, str(tmp_path / "style.jpg"))
+
+        processor = BatchProcessor(transfer_method=match_histograms_multichannel)
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=tmp_path / "style.jpg",
+            output_dir=output_dir,
+            pattern=None,
+        )
+
+        assert len(results) == 1
+        assert results[0].name == "styled_image.png"
+
+    def test_iterable_pattern_processes_each_glob_once(
+        self, tmp_path, sample_image, sample_style_image
+    ):
+        """An iterable of glob patterns is supported and deduplicated."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+
+        save_image(sample_image, str(content_dir / "image.jpg"))
+        save_image(sample_image, str(content_dir / "image.png"))
+        save_image(sample_style_image, str(tmp_path / "style.jpg"))
+
+        processor = BatchProcessor(transfer_method=match_histograms_multichannel)
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=tmp_path / "style.jpg",
+            output_dir=output_dir,
+            pattern=["*.jpg", "*.jp*g", "*.png"],
+        )
+
+        assert len(results) == 2
+        assert {path.name for path in results} == {"styled_image.jpg", "styled_image.png"}
+
     def test_process_directory_error_handling(self, tmp_path, sample_image, sample_style_image):
         """Test error handling in directory processing."""
 
@@ -219,3 +287,72 @@ class TestBatchProcessor:
         assert "invalid.jpg" in str(failed_path)
         assert isinstance(error_msg, str)
         assert len(error_msg) > 0
+
+    def test_process_directory_empty(self, tmp_path):
+        """Empty content directory completes without error."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+
+        callback_calls = []
+
+        def callback(processed, total):
+            # Mirrors the CLI progress callback, which divides by total.
+            percent = (processed / total) * 100
+            callback_calls.append((processed, total, percent))
+
+        processor = BatchProcessor(
+            transfer_method=match_histograms_multichannel,
+            progress_callback=callback,
+        )
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=None,
+            output_dir=output_dir,
+        )
+
+        assert results == []
+        assert processor.failed_files == []
+        assert callback_calls == []
+
+    def test_process_directory_missing_content_dir(self, tmp_path):
+        """Nonexistent content directory raises FileNotFoundError."""
+        processor = BatchProcessor(transfer_method=match_histograms_multichannel)
+
+        with pytest.raises(FileNotFoundError, match="does not exist or is not a directory"):
+            processor.process_directory(
+                content_dir=tmp_path / "does_not_exist",
+                style_image=None,
+                output_dir=tmp_path / "output",
+            )
+
+    def test_final_callback_reports_processed_count(
+        self, tmp_path, sample_image, sample_style_image
+    ):
+        """Final callback reports successes + failures, not only successes."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+
+        save_image(sample_image, str(content_dir / "valid.jpg"))
+        (content_dir / "invalid.jpg").write_bytes(b"corrupted jpeg data")
+        save_image(sample_style_image, str(tmp_path / "style.jpg"))
+
+        callback_calls = []
+
+        def callback(processed, total):
+            callback_calls.append((processed, total))
+
+        processor = BatchProcessor(
+            transfer_method=match_histograms_multichannel,
+            progress_callback=callback,
+        )
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=tmp_path / "style.jpg",
+            output_dir=output_dir,
+        )
+
+        assert len(results) == 1
+        assert len(processor.failed_files) == 1
+        assert callback_calls[-1] == (2, 2)

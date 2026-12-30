@@ -8,6 +8,19 @@ import numpy as np
 
 from colorcast.processing.cache import StyleTransferCache
 
+#: Shared metadata for scalar parameters that range over the unit interval.
+_UNIT_INTERVAL_PARAMETER: dict[str, Any] = {
+    "default": 1.0,
+    "min": 0.0,
+    "max": 1.0,
+    "type": float,
+}
+
+#: Slider label shared by Daltonization methods and the GUI.
+DALTONIZATION_SLIDER_LABEL = (
+    "Correction Intensity (0%=uncorrected simulated baseline, 100%=fully corrected):"
+)
+
 
 class TransferMethod(ABC):
     """Abstract base class for transfer methods."""
@@ -15,7 +28,7 @@ class TransferMethod(ABC):
     # --- Slider label constants for subclasses -------------------------------
     _SLIDER_STYLE = "Style Intensity:"
     _SLIDER_SEVERITY = "Severity (0%=normal, 100%=full):"
-    _SLIDER_CORRECTION = "Correction Intensity (0%=original, 100%=fully corrected):"
+    _SLIDER_CORRECTION = DALTONIZATION_SLIDER_LABEL
 
     @property
     @abstractmethod
@@ -31,7 +44,12 @@ class TransferMethod(ABC):
 
     @property
     def parameters(self) -> dict[str, dict]:
-        """Configurable parameters and their defaults."""
+        """Configurable parameters accepted by ``transfer``.
+
+        Keys are parameter names; each value is a metadata mapping with
+        ``default``, ``min``, ``max``, and ``type`` entries. The CLI forwards
+        an option only when its parameter name is present in this mapping.
+        """
         return {}
 
     #: Whether the method needs a reference (style) image. Methods that
@@ -86,7 +104,7 @@ class TransferMethod(ABC):
 class TransferMethodRegistry:
     """Registry for transfer methods."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._methods: dict[str, type[TransferMethod]] = {}
         self._cache: StyleTransferCache | None = None  # lazy-initialized
         self._cache_lock = threading.Lock()
@@ -127,7 +145,7 @@ class TransferMethodRegistry:
 
         return cache.get_or_compute(cache_key, _compute)
 
-    def cache_stats(self) -> dict:
+    def cache_stats(self) -> dict[str, int]:
         """
         Get cache hit/miss/size statistics.
 
@@ -135,14 +153,16 @@ class TransferMethodRegistry:
             Dictionary with ``hits``, ``misses``, and ``size`` keys, or
             an empty dict when the cache has not been initialized.
         """
-        if self._cache is None:
-            return {}
-        return self._cache.stats()
+        with self._cache_lock:
+            if self._cache is None:
+                return {}
+            return self._cache.stats()
 
     def clear_cache(self) -> None:
         """Remove all cached entries."""
-        if self._cache is not None:
-            self._cache.clear()
+        with self._cache_lock:
+            if self._cache is not None:
+                self._cache.clear()
 
     def register(self, method_class: type[TransferMethod]) -> type[TransferMethod]:
         """
@@ -153,8 +173,13 @@ class TransferMethodRegistry:
 
         Returns:
             The registered method class (for decorator use)
+
+        Raises:
+            ValueError: If a method with the same id is already registered
         """
         instance = method_class()
+        if instance.id in self._methods:
+            raise ValueError(f"Transfer method already registered: {instance.id}")
         self._methods[instance.id] = method_class
         return method_class
 
@@ -261,14 +286,7 @@ class LabTransferMethod(TransferMethod):
 
     @property
     def parameters(self) -> dict[str, dict]:
-        return {
-            "alpha": {
-                "default": 1.0,
-                "min": 0.0,
-                "max": 1.0,
-                "type": float,
-            }
-        }
+        return {"alpha": dict(_UNIT_INTERVAL_PARAMETER)}
 
     def transfer(
         self,
@@ -336,7 +354,7 @@ class LutSCurveMethod(TransferMethod):
 
 @registry.register
 class LutContrastMethod(TransferMethod):
-    """LUT with contrast curve method."""
+    """LUT transfer followed by a linear contrast stretch around a 0.5 midpoint."""
 
     @property
     def name(self) -> str:
@@ -489,7 +507,7 @@ class SelectiveHighlightsMethod(TransferMethod):
 
 @registry.register
 class DeuteranopiaSimulatorMethod(TransferMethod):
-    """Deuteranopia (green-cone absent) colour-blindness simulation.
+    """Deuteranopia (green-cone absent) color-blindness simulation.
 
     Unlike the style-transfer methods, this method ignores the reference
     image entirely and transforms the source image alone.  The ``intensity``
@@ -521,7 +539,7 @@ class DeuteranopiaSimulatorMethod(TransferMethod):
 
 @registry.register
 class ProtanopiaSimulatorMethod(TransferMethod):
-    """Protanopia (red-cone absent) colour-blindness simulation."""
+    """Protanopia (red-cone absent) color-blindness simulation."""
 
     @property
     def name(self) -> str:
@@ -547,7 +565,7 @@ class ProtanopiaSimulatorMethod(TransferMethod):
 
 @registry.register
 class TritanopiaSimulatorMethod(TransferMethod):
-    """Tritanopia (blue-cone absent) colour-blindness simulation."""
+    """Tritanopia (blue-cone absent) color-blindness simulation."""
 
     @property
     def name(self) -> str:
@@ -575,10 +593,11 @@ class TritanopiaSimulatorMethod(TransferMethod):
 class DaltonizeProtanopiaMethod(TransferMethod):
     """Daltonization correction for protanopia (red-cone absent).
 
-    Like the simulators, this method ignores the reference image and
-    transforms the source image alone.  The full correction is computed
-    at ``intensity=1.0``; the GUI blends original and corrected images
-    through its intensity slider.
+    The method ignores the reference image and transforms the source image
+    alone.  ``intensity`` is the correction strength forwarded to
+    :func:`colorcast.analysis.daltonization.daltonize`; in the GUI the slider
+    runs from the uncorrected simulated baseline at 0 % to the fully corrected
+    result at 100 %.
     """
 
     @property
@@ -591,6 +610,10 @@ class DaltonizeProtanopiaMethod(TransferMethod):
 
     requires_reference = False
     slider_label = TransferMethod._SLIDER_CORRECTION
+
+    @property
+    def parameters(self) -> dict[str, dict]:
+        return {"intensity": dict(_UNIT_INTERVAL_PARAMETER)}
 
     def transfer(
         self,
@@ -606,7 +629,14 @@ class DaltonizeProtanopiaMethod(TransferMethod):
 
 @registry.register
 class DaltonizeDeuteranopiaMethod(TransferMethod):
-    """Daltonization correction for deuteranopia (green-cone absent)."""
+    """Daltonization correction for deuteranopia (green-cone absent).
+
+    The method ignores the reference image and transforms the source image
+    alone.  ``intensity`` is the correction strength forwarded to
+    :func:`colorcast.analysis.daltonization.daltonize`; in the GUI the slider
+    runs from the uncorrected simulated baseline at 0 % to the fully corrected
+    result at 100 %.
+    """
 
     @property
     def name(self) -> str:
@@ -618,6 +648,10 @@ class DaltonizeDeuteranopiaMethod(TransferMethod):
 
     requires_reference = False
     slider_label = TransferMethod._SLIDER_CORRECTION
+
+    @property
+    def parameters(self) -> dict[str, dict]:
+        return {"intensity": dict(_UNIT_INTERVAL_PARAMETER)}
 
     def transfer(
         self,
@@ -633,7 +667,14 @@ class DaltonizeDeuteranopiaMethod(TransferMethod):
 
 @registry.register
 class DaltonizeTritanopiaMethod(TransferMethod):
-    """Daltonization correction for tritanopia (blue-cone absent)."""
+    """Daltonization correction for tritanopia (blue-cone absent).
+
+    The method ignores the reference image and transforms the source image
+    alone.  ``intensity`` is the correction strength forwarded to
+    :func:`colorcast.analysis.daltonization.daltonize`; in the GUI the slider
+    runs from the uncorrected simulated baseline at 0 % to the fully corrected
+    result at 100 %.
+    """
 
     @property
     def name(self) -> str:
@@ -645,6 +686,10 @@ class DaltonizeTritanopiaMethod(TransferMethod):
 
     requires_reference = False
     slider_label = TransferMethod._SLIDER_CORRECTION
+
+    @property
+    def parameters(self) -> dict[str, dict]:
+        return {"intensity": dict(_UNIT_INTERVAL_PARAMETER)}
 
     def transfer(
         self,

@@ -87,6 +87,26 @@ class TestLabColorTransfer:
         assert result.shape == source.shape
         assert np.all(result >= 0) and np.all(result <= 1)
 
+    def test_constant_images(self):
+        """Solid images map to the reference color without noise."""
+        source = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+
+        result = color_transfer_lab(source, reference)
+
+        np.testing.assert_allclose(result, reference, atol=1e-3)
+
+    def test_near_constant_source(self):
+        """A near-constant source maps to the reference color without noise."""
+        rng = np.random.default_rng(5)
+        base = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        source = (base + rng.normal(0.0, 1e-7, size=base.shape)).astype(np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+
+        result = color_transfer_lab(source, reference)
+
+        np.testing.assert_allclose(result, reference, atol=1e-3)
+
     def test_extreme_color_values(self):
         """Test with extreme color values (very dark/bright images)."""
         # Very dark source

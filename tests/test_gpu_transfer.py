@@ -14,6 +14,11 @@ from colorcast.processing.gpu_transfer import (
     gpu_mean_std_transfer,
     is_gpu_available,
 )
+from colorcast.processing.transfer_methods import color_transfer_lab, color_transfer_meanstd
+
+_requires_gpu = pytest.mark.skipif(
+    not is_gpu_available(), reason="CuPy with a CUDA device is not available"
+)
 
 
 class TestIsGpuAvailable:
@@ -81,6 +86,33 @@ class TestGpuMeanStdTransfer:
         assert result.shape == source.shape
         np.testing.assert_allclose(result, 0.8, atol=1e-5)
 
+    def test_solid_source_uses_reference_mean(self):
+        """A solid source maps to the reference mean without noise."""
+        source = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+        result = gpu_mean_std_transfer(source, reference)
+        assert result.dtype == np.float32
+        np.testing.assert_allclose(result, 0.8, atol=1e-6)
+
+    def test_solid_source_with_textured_reference(self):
+        """Every pixel of a solid channel maps to the reference channel mean."""
+        rng = np.random.default_rng(0)
+        source = np.full((64, 64, 3), 0.4, dtype=np.float32)
+        reference = rng.random((64, 64, 3), dtype=np.float32)
+        result = gpu_mean_std_transfer(source, reference)
+        for channel in range(3):
+            expected = float(np.mean(reference[:, :, channel].astype(np.float64)))
+            np.testing.assert_allclose(result[:, :, channel], expected, atol=1e-6)
+
+    def test_near_constant_source_uses_reference_mean(self):
+        """A source with sub-threshold variance maps to the reference mean."""
+        rng = np.random.default_rng(1)
+        base = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        source = (base + rng.normal(0.0, 1e-7, size=base.shape)).astype(np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+        result = gpu_mean_std_transfer(source, reference)
+        np.testing.assert_allclose(result, 0.8, atol=1e-6)
+
     def test_no_nan_no_inf(self):
         source = np.random.rand(50, 50, 3).astype(np.float32)
         reference = np.random.rand(50, 50, 3).astype(np.float32)
@@ -136,6 +168,12 @@ class TestGpuLabTransfer:
         np.testing.assert_array_almost_equal(r1, r3, decimal=5)
         np.testing.assert_array_almost_equal(r2, source, decimal=4)
 
+    def test_nan_alpha_raises(self):
+        source = np.random.rand(20, 20, 3).astype(np.float32)
+        reference = np.random.rand(20, 20, 3).astype(np.float32)
+        with pytest.raises(ValueError, match="alpha"):
+            gpu_lab_transfer(source, reference, alpha=np.nan)
+
     def test_no_nan_no_inf(self):
         source = np.random.rand(50, 50, 3).astype(np.float32)
         reference = np.random.rand(50, 50, 3).astype(np.float32)
@@ -155,6 +193,50 @@ class TestGpuLabTransfer:
         r1 = gpu_lab_transfer(source, reference, alpha=0.5)
         r2 = gpu_lab_transfer(source, reference, alpha=0.5)
         np.testing.assert_array_equal(r1, r2)
+
+
+@_requires_gpu
+class TestGpuCpuParity:
+    """Parity between GPU and CPU paths; requires CuPy and a CUDA device."""
+
+    def test_mean_std_solid_parity(self):
+        source = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+        np.testing.assert_allclose(
+            gpu_mean_std_transfer(source, reference),
+            color_transfer_meanstd(source, reference),
+            atol=1e-5,
+        )
+
+    def test_mean_std_near_constant_parity(self):
+        rng = np.random.default_rng(1)
+        base = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        source = (base + rng.normal(0.0, 1e-7, size=base.shape)).astype(np.float32)
+        reference = np.random.default_rng(2).random((32, 32, 3), dtype=np.float32)
+        np.testing.assert_allclose(
+            gpu_mean_std_transfer(source, reference),
+            color_transfer_meanstd(source, reference),
+            atol=1e-5,
+        )
+
+    def test_mean_std_textured_parity(self):
+        rng = np.random.default_rng(3)
+        source = rng.random((32, 32, 3), dtype=np.float32)
+        reference = rng.random((32, 32, 3), dtype=np.float32)
+        np.testing.assert_allclose(
+            gpu_mean_std_transfer(source, reference),
+            color_transfer_meanstd(source, reference),
+            atol=1e-5,
+        )
+
+    def test_lab_transfer_constant_parity(self):
+        source = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        reference = np.full((32, 32, 3), 0.8, dtype=np.float32)
+        np.testing.assert_allclose(
+            gpu_lab_transfer(source, reference),
+            color_transfer_lab(source, reference),
+            atol=1e-5,
+        )
 
 
 class TestGpuHistogramMatchingMultichannel:

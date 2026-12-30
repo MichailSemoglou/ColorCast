@@ -2,23 +2,22 @@
 
 Public API
 ----------
-- :func:`load_image` — load an image file and return a normalized RGB array.
-- :func:`load_image_with_meta` — same as :func:`load_image`, but also return
+- :func:`load_image` - load an image file and return a normalized RGB array.
+- :func:`load_image_with_meta` - same as :func:`load_image`, but also return
   metadata about the original format before RGB conversion.
-- :func:`save_image` — save an image array to disk with extension validation.
-- :func:`ensure_rgb` — convert grayscale or RGBA arrays to RGB.
-- :func:`normalize_to_float32` — normalize any supported dtype to float32 in
+- :func:`save_image` - save an image array to disk with extension validation.
+- :func:`ensure_rgb` - convert grayscale or RGBA arrays to RGB.
+- :func:`normalize_to_float32` - normalize any supported dtype to float32 in
   [0, 1].
 
 Data structures
 ---------------
-- :class:`ImageMeta` — metadata about an image's original dimensions and
+- :class:`ImageMeta` - metadata about an image's original dimensions and
   channel count before normalization.
 """
 
 import logging
 import os
-import threading
 from pathlib import Path
 from typing import NamedTuple
 
@@ -36,7 +35,6 @@ from colorcast.utils.validators_enhanced import (
 logger = logging.getLogger(__name__)
 
 _MAX_FILE_BYTES = 200_000_000  # 200 MB
-_PIL_IMAGE_LOCK = threading.Lock()
 
 
 def _read_image_array(filepath: str) -> np.ndarray:
@@ -55,7 +53,7 @@ def _read_image_array(filepath: str) -> np.ndarray:
         )
     if arr.ndim == 3 and arr.shape[-1] not in {1, 3, 4}:
         raise InvalidImageFormatError(
-            "Multi-frame image stacks are not supported; provide a single image frame."
+            f"Unsupported number of channels: {arr.shape[-1]} (expected 1, 3, or 4)."
         )
     return arr
 
@@ -63,54 +61,70 @@ def _read_image_array(filepath: str) -> np.ndarray:
 def _get_image_dimensions(filepath: str, max_pixels: int | None = None) -> tuple[int, int]:
     """Return ``(width, height)`` from the image header without decoding pixels.
 
-    Uses PIL if available; on any PIL failure, decodes with
-    ``skimage.io.imread`` (which allocates the full array) and reads the
-    shape instead. ``DecompressionBombError`` is treated as a hard limit
-    violation and re-raised so the caller can reject oversized images before
-    a full decode.
+    Uses PIL to read header dimensions without modifying process-wide Pillow
+    state such as ``Image.MAX_IMAGE_PIXELS``. The requested pixel budget is
+    enforced directly on the header dimensions, and Pillow decompression-bomb
+    errors and warnings are converted to :class:`ValidationError`. When Pillow
+    is unavailable or the header read fails for another reason, falls back to
+    ``skimage.io.imread`` (which allocates the full array) and enforces the same
+    pixel budget on the decoded shape.
 
     Args:
         filepath: Path to the image file to inspect.
-        max_pixels: Optional pixel-limit override for the PIL header probe.
+        max_pixels: Optional pixel-budget override. Defaults to
+            :data:`MAX_IMAGE_PIXELS`. Pixel count is width times height;
+            channel count is not included.
 
     Returns:
         tuple[int, int]: The image dimensions as ``(width, height)`` in pixels.
+
+    Raises:
+        ValidationError: If the image exceeds the pixel limit (possible
+            decompression bomb).
     """
     try:
         from PIL import Image as _PILImage
     except ImportError:
         _PILImage = None  # type: ignore[assignment]
 
+    pixel_limit = max_pixels if max_pixels is not None else MAX_IMAGE_PIXELS
+
     if _PILImage is not None:
-        pixel_limit = max_pixels if max_pixels is not None else MAX_IMAGE_PIXELS
-        with _PIL_IMAGE_LOCK:
-            original_limit = getattr(_PILImage, "MAX_IMAGE_PIXELS", None)
-            if pixel_limit is not None:
-                _PILImage.MAX_IMAGE_PIXELS = pixel_limit
-            try:
-                with _PILImage.open(filepath) as img:
-                    return img.size  # (width, height)
-            except _PILImage.DecompressionBombError:
-                raise
-            except _PILImage.DecompressionBombWarning as e:
-                raise _PILImage.DecompressionBombError(str(pixel_limit)) from e
-            except (OSError, ValueError):
-                pass
-            except Exception:
-                logger.warning(
-                    "PIL header read failed for %r; falling back to full decode", filepath
+        try:
+            with _PILImage.open(filepath) as img:
+                width, height = img.size
+        except (
+            _PILImage.DecompressionBombError,
+            _PILImage.DecompressionBombWarning,
+        ) as e:
+            raise ValidationError(
+                f"Image exceeds the pixel limit ({pixel_limit:,} pixels); "
+                "possible decompression bomb"
+            ) from e
+        except (OSError, ValueError):
+            pass
+        except Exception:
+            logger.warning("PIL header read failed for %r; falling back to full decode", filepath)
+        else:
+            total_pixels = width * height
+            if total_pixels > pixel_limit:
+                raise ValidationError(
+                    f"Image exceeds the pixel limit ({pixel_limit:,} pixels): "
+                    f"{width}x{height} = {total_pixels:,} pixels; "
+                    "possible decompression bomb"
                 )
-            finally:
-                if pixel_limit is not None:
-                    if original_limit is None:
-                        delattr(_PILImage, "MAX_IMAGE_PIXELS")
-                    else:
-                        _PILImage.MAX_IMAGE_PIXELS = original_limit
+            return (width, height)
 
     arr = _read_image_array(filepath)
-    if arr.ndim == 2:
-        return (arr.shape[1], arr.shape[0])
-    return (arr.shape[1], arr.shape[0])
+    width, height = arr.shape[1], arr.shape[0]
+    total_pixels = width * height
+    if total_pixels > pixel_limit:
+        raise ValidationError(
+            f"Image exceeds the pixel limit ({pixel_limit:,} pixels): "
+            f"{width}x{height} = {total_pixels:,} pixels; "
+            "possible decompression bomb"
+        )
+    return (width, height)
 
 
 class ImageMeta(NamedTuple):
@@ -221,25 +235,33 @@ def normalize_to_float32(array: np.ndarray) -> np.ndarray:
 
 
 def load_image_with_meta(
-    path: str, max_pixels: int = 50000000, max_dimension: int | None = None
+    path: str, max_pixels: int = MAX_IMAGE_PIXELS, max_dimension: int | None = None
 ) -> tuple[np.ndarray, "ImageMeta"]:
     """
     Load and validate an image file, returning the array and original format metadata.
 
     Identical to :func:`load_image` but also returns an :class:`ImageMeta` describing
     the image's shape before ``ensure_rgb`` is applied, so callers can report
-    conversions (grayscale→RGB, RGBA→RGB) without re-opening the file.
+    conversions (grayscale to RGB, RGBA to RGB) without re-opening the file.
 
     Args:
-        path: Path to image file
-        max_pixels: Maximum allowed pixels (default: 50MP)
-        max_dimension: If set, resize so max dimension doesn't exceed this value
+        path: Path to image file.
+        max_pixels: Maximum allowed pixel count, defined as width times height
+            (channel count is not included). Defaults to
+            :data:`MAX_IMAGE_PIXELS` (50 MP). The budget is checked against the
+            header dimensions before decoding and against the final array.
+        max_dimension: Optional maximum side length in pixels. ``None``
+            (default) applies no side-length limit, so the pixel budget alone
+            decides whether the image is accepted. When set, the image is
+            resized so its longest side does not exceed this value (each side
+            stays at least 1 pixel), and the same limit is enforced by
+            :func:`validate_image_array`. Values above 8192 are honored.
 
     Returns:
-        Tuple of (RGB float32 array in [0, 1], ImageMeta)
+        Tuple of (RGB float64 array in [0, 1], ImageMeta)
 
     Raises:
-        FileNotFoundError: If file doesn't exist
+        FileNotFoundError: If file does not exist
         InvalidImageFormatError: If image format is unsupported
         ImageLoadError: If image fails to load
         ValidationError: If image size exceeds limits
@@ -250,56 +272,65 @@ def load_image_with_meta(
     if file_bytes > _MAX_FILE_BYTES:
         raise ValidationError(f"File too large: {file_bytes:,} bytes (max {_MAX_FILE_BYTES:,})")
 
-    width, height = _get_image_dimensions(path, max_pixels=max_pixels)
-    total_pixels = width * height
-    if total_pixels > max_pixels:
-        raise ValidationError(
-            f"Image too large: {width}×{height} = {total_pixels:,} pixels " f"(max {max_pixels:,})"
+    try:
+        width, height = _get_image_dimensions(path, max_pixels=max_pixels)
+        total_pixels = width * height
+        if total_pixels > max_pixels:
+            raise ValidationError(
+                f"Image too large: {width}x{height} = {total_pixels:,} pixels (max {max_pixels:,})"
+            )
+
+        img = img_as_float(_read_image_array(path))
+
+        meta = ImageMeta(
+            original_ndim=img.ndim,
+            original_channels=img.shape[2] if img.ndim == 3 else 0,
         )
 
-    try:
-        img = img_as_float(_read_image_array(path))
-    except InvalidImageFormatError:
+        img = ensure_rgb(img)
+
+        if max_dimension is not None:
+            h, w = img.shape[:2]
+            if max(h, w) > max_dimension:
+                scale = max_dimension / max(h, w)
+                # Clamp to at least 1 pixel so extreme aspect ratios cannot
+                # truncate a dimension to zero.
+                new_h, new_w = max(1, int(h * scale)), max(1, int(w * scale))
+                img = transform.resize(img, (new_h, new_w), anti_aliasing=True, preserve_range=True)
+    except (InvalidImageFormatError, ValidationError):
         raise
     except OSError as e:
         raise ImageLoadError(f"Failed to read image file: {e}") from e
     except Exception as e:
         raise ImageLoadError(f"Unexpected error loading image: {e}") from e
 
-    meta = ImageMeta(
-        original_ndim=img.ndim,
-        original_channels=img.shape[2] if img.ndim == 3 else 0,
-    )
-
-    img = ensure_rgb(img)
-
-    if max_dimension is not None:
-        h, w = img.shape[:2]
-        if max(h, w) > max_dimension:
-            scale = max_dimension / max(h, w)
-            new_h, new_w = int(h * scale), int(w * scale)
-            img = transform.resize(img, (new_h, new_w), anti_aliasing=True, preserve_range=True)
-
-    validate_image_array(img, max_pixels=max_pixels)
+    validate_image_array(img, max_pixels=max_pixels, max_dimension=max_dimension)
     return img, meta
 
 
 def load_image(
-    path: str, max_pixels: int = 50000000, max_dimension: int | None = None
+    path: str, max_pixels: int = MAX_IMAGE_PIXELS, max_dimension: int | None = None
 ) -> np.ndarray:
     """
     Load and validate an image file.
 
     Args:
-        path: Path to image file
-        max_pixels: Maximum allowed pixels (default: 50MP)
-        max_dimension: If set, resize so max dimension doesn't exceed this value
+        path: Path to image file.
+        max_pixels: Maximum allowed pixel count, defined as width times height
+            (channel count is not included). Defaults to
+            :data:`MAX_IMAGE_PIXELS` (50 MP). The budget is checked against the
+            header dimensions before decoding and against the final array.
+        max_dimension: Optional maximum side length in pixels. ``None``
+            (default) applies no side-length limit; an explicit value resizes
+            the image so its longest side does not exceed the limit and is
+            forwarded to :func:`validate_image_array`. Values above 8192 are
+            honored.
 
     Returns:
         RGB image array in float format [0, 1]
 
     Raises:
-        FileNotFoundError: If file doesn't exist
+        FileNotFoundError: If file does not exist
         InvalidImageFormatError: If image format is unsupported
         ImageLoadError: If image fails to load
         ValidationError: If image size exceeds limits
@@ -325,18 +356,16 @@ def save_image(img_array: np.ndarray, path: str) -> None:
     """
     from colorcast.utils.exceptions import ImageProcessingError
 
-    # Validate file extension (don't check existence for new files)
+    # Validate file extension (do not check existence for new files)
     path_obj = Path(path)
     if path_obj.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
-        from colorcast.utils.exceptions import ValidationError
-
         raise ValidationError(
             f"Invalid file extension. Allowed: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}"
         )
 
     # Validate dtype and convert to uint8 if needed
     if img_array.dtype == np.float64 or img_array.dtype == np.float32:
-        save_img = (np.clip(img_array, 0, 1) * 255).astype(np.uint8)
+        save_img = np.round(np.clip(img_array, 0, 1) * 255).astype(np.uint8)
     elif img_array.dtype == np.uint8:
         save_img = img_array
     else:

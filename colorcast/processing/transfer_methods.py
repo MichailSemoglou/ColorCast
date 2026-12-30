@@ -8,18 +8,33 @@ from skimage import color, exposure, transform
 from colorcast.processing.image_loader import normalize_to_float32
 
 # --- Shared numerical constants -------------------------------------------
-_EPSILON = 1e-8
-_LAB_L_BOUNDS = (0.0, 100.0)
-_LAB_AB_BOUNDS = (-128.0, 127.0)
+EPSILON = 1e-8
+# Relative tolerance below which a source channel is treated as constant.
+ZERO_STD_TOLERANCE = 1e-6
+LAB_L_BOUNDS = (0.0, 100.0)
+LAB_AB_BOUNDS = (-128.0, 127.0)
+
+# Private aliases kept for backwards compatibility.
+_EPSILON = EPSILON
+_ZERO_STD_TOLERANCE = ZERO_STD_TOLERANCE
+_LAB_L_BOUNDS = LAB_L_BOUNDS
+_LAB_AB_BOUNDS = LAB_AB_BOUNDS
 
 
-def _meanstd_transfer(source: np.ndarray, reference: np.ndarray) -> np.ndarray:
+def meanstd_transfer(source: np.ndarray, reference: np.ndarray) -> np.ndarray:
     """
     Per-channel mean and standard deviation transfer.
 
+    Channel statistics are accumulated in float64 so that constant and
+    low-variance channels are not corrupted by float32 rounding noise. A
+    source channel whose standard deviation is effectively zero maps to the
+    reference channel mean directly instead of amplifying numerical noise
+    through the scale factor.
+
     The caller is responsible for validating and resizing inputs before
-    calling this function.  Both arrays must be three-channel float32
-    images with identical spatial dimensions.
+    calling this function. Both arrays must be three-channel float arrays
+    with identical spatial dimensions and dtype: float32 for RGB inputs,
+    float64 for the Lab arrays passed by ``color_transfer_lab``.
 
     Args:
         source: Pre-validated three-channel source array (H, W, 3).
@@ -30,16 +45,24 @@ def _meanstd_transfer(source: np.ndarray, reference: np.ndarray) -> np.ndarray:
         Transferred image array with the same shape and dtype as
         ``source``.
     """
-    result = np.empty_like(source)
+    result = np.empty(source.shape, dtype=np.float64)
     for i in range(3):
-        source_mean = np.mean(source[:, :, i])
-        source_std = np.std(source[:, :, i])
-        ref_mean = np.mean(reference[:, :, i])
-        ref_std = np.std(reference[:, :, i])
-        result[:, :, i] = (
-            (source[:, :, i] - source_mean) * (ref_std / (source_std + _EPSILON))
-        ) + ref_mean
-    return result
+        source_channel = np.asarray(source[:, :, i], dtype=np.float64)
+        reference_channel = np.asarray(reference[:, :, i], dtype=np.float64)
+        source_mean = float(np.mean(source_channel))
+        source_std = float(np.std(source_channel))
+        ref_mean = float(np.mean(reference_channel))
+        ref_std = float(np.std(reference_channel))
+        if source_std <= ZERO_STD_TOLERANCE * max(1.0, abs(source_mean)):
+            result[:, :, i] = ref_mean
+        else:
+            scale = ref_std / (source_std + EPSILON)
+            result[:, :, i] = (source_channel - source_mean) * scale + ref_mean
+    return result.astype(source.dtype, copy=False)
+
+
+# Private alias kept for backwards compatibility.
+_meanstd_transfer = meanstd_transfer
 
 
 def validate_and_resize_images(
@@ -61,11 +84,17 @@ def validate_and_resize_images(
         Tuple of (validated_source, validated_reference) as float32 in [0, 1]
 
     Raises:
-        ValueError: If either image does not have shape (H, W, 3)
+        ValueError: If either image does not have shape (H, W, 3), or has a
+            zero-size dimension
         TypeError: If either image has a signed integer dtype
     """
     source = normalize_to_float32(source)
     reference = normalize_to_float32(reference)
+
+    if source.size == 0 or reference.size == 0:
+        raise ValueError(
+            f"Images must have non-zero area, got shapes {source.shape} and {reference.shape}."
+        )
 
     if source.shape != reference.shape:
         reference = transform.resize(
@@ -130,7 +159,7 @@ def color_transfer_meanstd(source: np.ndarray, reference: np.ndarray) -> np.ndar
     """
     source, reference = validate_and_resize_images(source, reference)
 
-    result = _meanstd_transfer(source, reference)
+    result = meanstd_transfer(source, reference)
 
     return np.clip(result, 0, 1).astype(source.dtype)
 
@@ -210,9 +239,12 @@ def color_transfer_lab(
         Color-transferred image array (H, W, 3) in range [0, 1]
 
     Raises:
-        ValueError: If images have incorrect dimensions
+        ValueError: If images have incorrect dimensions or ``alpha`` is NaN
     """
     source, reference = validate_and_resize_images(source, reference)
+
+    if np.isnan(alpha):
+        raise ValueError("alpha must not be NaN")
 
     # Clamp alpha to valid range [0, 1]
     alpha = np.clip(alpha, 0.0, 1.0)
@@ -222,12 +254,12 @@ def color_transfer_lab(
     source_lab = color.rgb2lab(source)
     reference_lab = color.rgb2lab(reference)
 
-    result_lab = _meanstd_transfer(source_lab, reference_lab)
+    result_lab = meanstd_transfer(source_lab, reference_lab)
 
     # Clip to valid Lab ranges
-    result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], *_LAB_L_BOUNDS)
-    result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], *_LAB_AB_BOUNDS)
-    result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], *_LAB_AB_BOUNDS)
+    result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], *LAB_L_BOUNDS)
+    result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], *LAB_AB_BOUNDS)
+    result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], *LAB_AB_BOUNDS)
 
     # Apply alpha blending for partial transfer
     if alpha < 1.0:
@@ -270,15 +302,42 @@ def selective_color_transfer(
         source: Source image array (H, W, 3) in range [0, 1]
         reference: Reference image array (H, W, 3) in range [0, 1]
         mode: Transfer mode ('full', 'shadows', 'midtones', 'highlights')
-        shadow_threshold: Luminance threshold for shadow region (0-1)
-        highlight_threshold: Luminance threshold for highlight region (0-1)
+        shadow_threshold: Luminance threshold for shadows and midtones (0-1);
+            ignored for highlights and full
+        highlight_threshold: Luminance threshold for highlights and midtones
+            (0-1); ignored for shadows and full
 
     Returns:
         Color-transferred image array (H, W, 3) in range [0, 1]
 
     Raises:
-        ValueError: If mode is invalid or images have incorrect dimensions
+        ValueError: If mode is invalid, images have incorrect dimensions,
+            a threshold used by the selected mode is outside ``[0, 1]``, or
+            ``midtones`` receives ``shadow_threshold >= highlight_threshold``.
     """
+    if mode not in ("full", "shadows", "midtones", "highlights"):
+        raise ValueError(
+            f"Invalid mode: {mode}. Valid modes are 'full', 'shadows', "
+            "'midtones', and 'highlights'."
+        )
+
+    if mode in ("shadows", "midtones") and not 0.0 <= shadow_threshold <= 1.0:
+        raise ValueError(
+            f"shadow_threshold must be in [0, 1], got shadow_threshold={shadow_threshold}."
+        )
+
+    if mode in ("highlights", "midtones") and not 0.0 <= highlight_threshold <= 1.0:
+        raise ValueError(
+            f"highlight_threshold must be in [0, 1], got highlight_threshold={highlight_threshold}."
+        )
+
+    if mode == "midtones" and not shadow_threshold < highlight_threshold:
+        raise ValueError(
+            "Thresholds must satisfy shadow_threshold < highlight_threshold for midtones, "
+            f"got shadow_threshold={shadow_threshold}, "
+            f"highlight_threshold={highlight_threshold}."
+        )
+
     source, reference = validate_and_resize_images(source, reference)
 
     # Calculate luminance using ITU-R BT.601 coefficients
@@ -288,7 +347,7 @@ def selective_color_transfer(
     # threshold to avoid hard edges at the boundary.
     _band = 0.05
 
-    def _smoothstep(lo, hi, x):
+    def _smoothstep(lo: float, hi: float, x: np.ndarray) -> np.ndarray:
         t = np.clip((x - lo) / (hi - lo), 0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
 
