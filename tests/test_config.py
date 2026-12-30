@@ -188,6 +188,13 @@ class TestColorCastConfigPersistence:
         assert isinstance(loaded.default_intensity, float)
         assert loaded.default_intensity == pytest.approx(1.0)
 
+    def test_load_rejects_overflowing_integer_default_intensity(self, tmp_path: Path):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"default_intensity": 10**400}), encoding="utf-8")
+        with pytest.raises(ValueError, match="default_intensity.*finite") as exc_info:
+            ColorCastConfig.load(path)
+        assert isinstance(exc_info.value.__cause__, OverflowError)
+
     def test_load_rejects_bool_for_float_field(self, tmp_path: Path):
         path = tmp_path / "config.json"
         path.write_text(json.dumps({"default_intensity": True}), encoding="utf-8")
@@ -199,6 +206,25 @@ class TestColorCastConfigPersistence:
         path.write_text(json.dumps({"window_width": True}), encoding="utf-8")
         with pytest.raises(TypeError, match="window_width"):
             ColorCastConfig.load(path)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_load_rejects_non_finite_default_intensity(self, tmp_path: Path, value):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"default_intensity": value}), encoding="utf-8")
+        with pytest.raises(ValueError, match="default_intensity.*finite"):
+            ColorCastConfig.load(path)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_constructor_rejects_non_finite_default_intensity(self, value):
+        with pytest.raises(ValueError, match="default_intensity.*finite"):
+            ColorCastConfig(default_intensity=value)
+
+    @pytest.mark.parametrize("value", [-1.0, 2.0])
+    def test_load_accepts_finite_out_of_range_default_intensity(self, tmp_path: Path, value):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"default_intensity": value}), encoding="utf-8")
+        loaded = ColorCastConfig.load(path)
+        assert loaded.default_intensity == pytest.approx(value)
 
     def test_load_invalid_utf8_raises_unicode_decode_error(self, tmp_path: Path):
         path = tmp_path / "config.json"

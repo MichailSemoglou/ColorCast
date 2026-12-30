@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -49,7 +50,8 @@ class ColorCastConfig:
     ``default_method`` is a registered method id, ``default_intensity`` lies
     in ``[0.0, 1.0]``, ``output_format`` is an image extension without a
     leading dot, and ``max_image_dimension`` matches the optional
-    ``max_dimension`` argument of the image loader.
+    ``max_dimension`` argument of the image loader.  Construction rejects
+    non-finite ``default_intensity`` values with ``ValueError``.
 
     Attributes:
         window_width: Initial main window width in pixels.
@@ -93,6 +95,16 @@ class ColorCastConfig:
     last_content_dir: str = ""
     last_style_dir: str = ""
     output_format: str = "png"
+
+    def __post_init__(self) -> None:
+        """Validate that ``default_intensity`` is finite."""
+        message = f"default_intensity: expected a finite number, got {self.default_intensity!r}"
+        try:
+            is_finite = math.isfinite(self.default_intensity)
+        except OverflowError as exc:
+            raise ValueError(message) from exc
+        if not is_finite:
+            raise ValueError(message)
 
     @staticmethod
     def get_config_path() -> Path:
@@ -164,7 +176,10 @@ class ColorCastConfig:
         loadable.  Values for known fields must match their declared types;
         integer values are accepted for floating-point fields because JSON
         does not distinguish the two numeric types.  ``max_image_dimension``
-        must be ``None`` or a positive integer.
+        must be ``None`` or a positive integer, and ``default_intensity``
+        must be finite.  The finite check is part of ``ColorCastConfig``
+        construction, so direct instantiation rejects non-finite values with
+        the same ``ValueError``.
 
         Missing or invalid files are not replaced with defaults here.  Callers
         that need fallback behavior, such as the GUI entry point, catch the
@@ -185,7 +200,8 @@ class ColorCastConfig:
             TypeError: If the top-level JSON value is not an object, or a
                 known field has an incompatible value type.
             ValueError: If ``max_image_dimension`` is not ``None`` and is
-                less than 1.
+                less than 1, or if ``default_intensity`` is not finite or
+                cannot be converted to a finite float.
         """
         resolved = Path(path) if path is not None else cls.get_config_path()
         raw = json.loads(resolved.read_text(encoding="utf-8"))
@@ -200,7 +216,10 @@ class ColorCastConfig:
             expected = field_types.get(key, Any)
             if expected is float and isinstance(value, int) and not isinstance(value, bool):
                 # JSON does not distinguish int from float; accept ints here.
-                filtered[key] = float(value)
+                try:
+                    filtered[key] = float(value)
+                except OverflowError as exc:
+                    raise ValueError(f"{key}: expected a finite number, got {value!r}") from exc
                 continue
             if _matches_type(value, expected):
                 if key == "max_image_dimension" and value is not None and value < 1:
@@ -213,6 +232,10 @@ class ColorCastConfig:
                     f"{key}: expected {_type_name(expected)}, "
                     f"got {type(value).__name__} ({value!r})"
                 )
+        if "default_intensity" in filtered:
+            intensity = filtered["default_intensity"]
+            if not math.isfinite(intensity):
+                raise ValueError(f"default_intensity: expected a finite number, got {intensity!r}")
         return cls(**filtered)
 
 

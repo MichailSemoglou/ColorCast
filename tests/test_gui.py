@@ -52,6 +52,53 @@ def _write_test_image(path: Path, seed: int = 0, height: int = 16, width: int = 
     save_image(_sample_rgb(height, width, seed=seed), str(path))
 
 
+def _capture_run_in_thread(monkeypatch):
+    """Replace _run_in_thread with a manual runner and return captured calls."""
+    import colorcast.gui as gui_module
+
+    pending = []
+
+    def fake_run(target, *, on_done=None):
+        pending.append((target, on_done))
+
+    monkeypatch.setattr(gui_module, "_run_in_thread", fake_run)
+    return pending
+
+
+def _complete_captured_call(pending, index):
+    """Execute a captured target and its completion callback synchronously."""
+    target, on_done = pending[index]
+    target()
+    if on_done is not None:
+        on_done()
+
+
+def _spy_show_image(monkeypatch, window):
+    """Record show_image calls while still rendering each image."""
+    shown = []
+    original = window.show_image
+
+    def spy(img_array, label):
+        shown.append((img_array, label))
+        original(img_array, label)
+
+    monkeypatch.setattr(window, "show_image", spy)
+    return shown
+
+
+def _make_daltonize_window(qt_app):
+    """Build a window with a completed Daltonize result for slider tests."""
+    from colorcast.gui import StyleTransferApp
+    from colorcast.utils.config import ColorCastConfig
+
+    window = StyleTransferApp(
+        ColorCastConfig(default_method="daltonize_protanopia", preview_size=4)
+    )
+    window.content_image = _sample_rgb(8, 8, seed=11)
+    window.apply_style_transfer()
+    return window
+
+
 def _run_main_with_captured_window(monkeypatch, config_path: Path) -> dict:
     """Run main() with fake Qt objects and return the captured window arguments."""
     import colorcast.gui as gui_module
@@ -423,6 +470,646 @@ class TestDaltonizationIntensityContract:
         assert not np.allclose(window.result_image, simulation)
 
 
+class TestAsyncIntensityTransfers:
+    """Daltonize slider updates run off the GUI thread with staleness guards."""
+
+    def test_daltonize_slider_schedules_async_instead_of_blocking(self, qt_app, monkeypatch):
+        from colorcast.processing.registry import registry
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+        show_calls = _spy_show_image(monkeypatch, window)
+        styled_before = window.styled_image
+        result_before = window.result_image
+        transfer_calls = []
+        original_transfer = type(registry).transfer_cached
+
+        def recording_transfer(self, method_id, source, reference, **kwargs):
+            transfer_calls.append((method_id, kwargs))
+            return original_transfer(self, method_id, source, reference, **kwargs)
+
+        monkeypatch.setattr(type(registry), "transfer_cached", recording_transfer)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+        assert window.styled_image is styled_before
+        assert window.result_image is result_before
+        assert transfer_calls == []
+        assert show_calls == []
+
+    def test_async_completion_updates_images_and_result_display(self, qt_app, monkeypatch):
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+        show_calls = _spy_show_image(monkeypatch, window)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+
+        _complete_captured_call(pending, 0)
+
+        expected = daltonize(window.content_image, "protanopia", intensity=0.5)
+        np.testing.assert_allclose(window.styled_image, expected, atol=1e-6)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert window.styled_image is window.result_image
+        assert len(show_calls) == 1
+        assert show_calls[0][0] is window.result_image
+        assert show_calls[0][1] is window.result_label
+        assert not window.result_label.pixmap().isNull()
+        assert window._intensity_worker_running is False
+
+    def test_stale_completion_discarded_while_newer_request_applies(self, qt_app, monkeypatch):
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        initial_styled = window.styled_image
+        pending = _capture_run_in_thread(monkeypatch)
+        show_calls = _spy_show_image(monkeypatch, window)
+
+        window.update_intensity(20)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+
+        window.update_intensity(80)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert window._intensity_pending is True
+        assert len(pending) == 1
+
+        _complete_captured_call(pending, 0)
+
+        assert window.styled_image is initial_styled
+        assert show_calls == []
+        assert len(pending) == 2
+        assert window._intensity_worker_running is True
+        stale_result = daltonize(window.content_image, "protanopia", intensity=0.2)
+
+        _complete_captured_call(pending, 1)
+
+        expected = daltonize(window.content_image, "protanopia", intensity=0.8)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert not np.allclose(window.result_image, stale_result)
+        assert len(show_calls) == 1
+        assert show_calls[0][0] is window.result_image
+        assert window._intensity_pending is False
+        assert window._intensity_worker_running is False
+
+    def test_rapid_slider_changes_coalesce_to_one_follow_up(self, qt_app, monkeypatch):
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(10)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+
+        for value in (30, 60, 90):
+            window.update_intensity(value)
+            window.update_timer.stop()
+            window.apply_intensity_blend()
+            assert len(pending) == 1
+            assert window._intensity_pending is True
+
+        _complete_captured_call(pending, 0)
+
+        assert len(pending) == 2
+        assert window._intensity_worker_running is True
+
+        _complete_captured_call(pending, 1)
+
+        expected = daltonize(window.content_image, "protanopia", intensity=0.9)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert window._intensity_worker_running is False
+
+    def test_pending_follow_up_stops_armed_timer_and_launches_once(self, qt_app, monkeypatch):
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(20)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+
+        window.update_intensity(80)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert window._intensity_pending is True
+        assert len(pending) == 1
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+
+        _complete_captured_call(pending, 0)
+
+        assert len(pending) == 2
+        assert window.update_timer.isActive() is False
+        assert window._intensity_pending is False
+        assert window._intensity_worker_running is True
+
+    def test_apply_style_transfer_stops_timer_and_discards_in_flight_worker(
+        self, qt_app, monkeypatch
+    ):
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+        show_calls = _spy_show_image(monkeypatch, window)
+
+        window.update_intensity(20)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+
+        window.update_intensity(80)
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+
+        window.apply_style_transfer()
+
+        assert window.update_timer.isActive() is False
+        assert window._intensity_pending is False
+        sync_styled = window.styled_image
+        sync_result = window.result_image
+        expected = daltonize(window.content_image, "protanopia", intensity=0.8)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert len(show_calls) == 1
+        assert len(pending) == 1
+
+        _complete_captured_call(pending, 0)
+
+        assert len(pending) == 1
+        assert window.styled_image is sync_styled
+        assert window.result_image is sync_result
+        assert len(show_calls) == 1
+        assert window._intensity_worker_running is False
+
+    def test_worker_exception_shows_error_keeps_prior_images_and_recovers(
+        self, qt_app, monkeypatch, caplog
+    ):
+        from PyQt5.QtWidgets import QMessageBox
+
+        from colorcast.analysis.daltonization import daltonize
+        from colorcast.processing.registry import registry
+
+        window = _make_daltonize_window(qt_app)
+        prior_styled = window.styled_image
+        prior_result = window.result_image
+        pending = _capture_run_in_thread(monkeypatch)
+        critical_calls = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda parent, title, msg: critical_calls.append((title, msg)),
+        )
+        call_count = 0
+        original_transfer = type(registry).transfer_cached
+
+        def flaky_transfer(self, method_id, source, reference, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("boom")
+            return original_transfer(self, method_id, source, reference, **kwargs)
+
+        monkeypatch.setattr(type(registry), "transfer_cached", flaky_transfer)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+
+        with caplog.at_level(logging.ERROR, logger="colorcast.gui"):
+            _complete_captured_call(pending, 0)
+
+        assert len(critical_calls) == 1
+        assert critical_calls[0][0] == "Error"
+        assert "Failed to apply style transfer: boom" in critical_calls[0][1]
+        assert window.styled_image is prior_styled
+        assert window.result_image is prior_result
+        assert window._intensity_worker_running is False
+        assert any(
+            "Style transfer failed: boom" in record.getMessage() for record in caplog.records
+        )
+
+        window.update_intensity(60)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 2
+
+        _complete_captured_call(pending, 1)
+
+        expected = daltonize(window.content_image, "protanopia", intensity=0.6)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert len(critical_calls) == 1
+
+    def test_stale_worker_failure_logs_error_without_modal(self, qt_app, monkeypatch, caplog):
+        from PyQt5.QtWidgets import QMessageBox
+
+        from colorcast.processing.registry import registry
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+        critical_calls = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda parent, title, msg: critical_calls.append((title, msg)),
+        )
+
+        def failing_transfer(self, method_id, source, reference, **kwargs):
+            raise RuntimeError("stale boom")
+
+        monkeypatch.setattr(type(registry), "transfer_cached", failing_transfer)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+        window.clear_images()
+        assert window.update_timer.isActive() is False
+
+        with caplog.at_level(logging.ERROR, logger="colorcast.gui"):
+            _complete_captured_call(pending, 0)
+
+        assert critical_calls == []
+        assert any(
+            record.levelno == logging.ERROR
+            and "Style transfer failed: stale boom" in record.getMessage()
+            for record in caplog.records
+        )
+        assert window._intensity_worker_running is False
+
+    def test_thread_start_failure_resets_state_and_reports_error(self, qt_app, monkeypatch, caplog):
+        from PyQt5.QtWidgets import QMessageBox
+
+        import colorcast.gui as gui_module
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        critical_calls = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda parent, title, msg: critical_calls.append((title, msg)),
+        )
+        live_before = set(gui_module._LIVE_WORKER_SIGNALS)
+        start_attempts = []
+
+        class FakeThread:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+                self.daemon = daemon
+
+            def start(self):
+                start_attempts.append(self)
+                if len(start_attempts) == 1:
+                    raise RuntimeError("cannot start thread")
+                self._target()
+
+        monkeypatch.setattr(gui_module, "Thread", FakeThread)
+
+        with caplog.at_level(logging.ERROR, logger="colorcast.gui"):
+            window.update_intensity(50)
+            window.update_timer.stop()
+            window.apply_intensity_blend()
+
+        assert len(start_attempts) == 1
+        assert window._intensity_worker_running is False
+        assert window._intensity_pending is False
+        assert window.update_timer.isActive() is False
+        assert set(gui_module._LIVE_WORKER_SIGNALS) == live_before
+        assert len(critical_calls) == 1
+        assert critical_calls[0][0] == "Error"
+        assert "Failed to apply style transfer: cannot start thread" in critical_calls[0][1]
+        assert any(
+            "Style transfer failed: cannot start thread" in record.getMessage()
+            for record in caplog.records
+        )
+
+        window.update_intensity(60)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+
+        assert len(start_attempts) == 2
+        qt_app.processEvents()
+        assert window._intensity_worker_running is False
+        assert set(gui_module._LIVE_WORKER_SIGNALS) == live_before
+        expected = daltonize(window.content_image, "protanopia", intensity=0.6)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert len(critical_calls) == 1
+
+    @pytest.mark.parametrize("slider_value", [0, 100])
+    def test_async_intensity_matches_synchronous_daltonize(self, qt_app, monkeypatch, slider_value):
+        from colorcast.analysis.daltonization import daltonize
+
+        window = _make_daltonize_window(qt_app)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(slider_value)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+
+        _complete_captured_call(pending, 0)
+
+        async_styled = window.styled_image.copy()
+        async_result = window.result_image.copy()
+        window.apply_style_transfer()
+        np.testing.assert_allclose(async_styled, window.styled_image, atol=1e-6)
+        np.testing.assert_allclose(async_result, window.result_image, atol=1e-6)
+        expected = daltonize(window.content_image, "protanopia", intensity=slider_value / 100.0)
+        np.testing.assert_allclose(async_result, expected, atol=1e-6)
+
+    def test_clear_images_invalidates_in_flight_completion(self, qt_app, monkeypatch):
+        window = _make_daltonize_window(qt_app)
+        show_calls = _spy_show_image(monkeypatch, window)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+
+        window.clear_images()
+
+        assert window.content_image is None
+        assert window.styled_image is None
+        assert window.result_image is None
+        assert window._intensity_worker_running is True
+        assert window._intensity_pending is False
+        assert window.update_timer.isActive() is False
+
+        _complete_captured_call(pending, 0)
+
+        assert show_calls == []
+        assert window.styled_image is None
+        assert window.result_image is None
+        assert window.result_label.text() == "No image loaded"
+        assert window._intensity_worker_running is False
+
+    def test_method_switch_invalidates_in_flight_completion(self, qt_app, monkeypatch):
+        from colorcast.processing.registry import registry
+
+        window = _make_daltonize_window(qt_app)
+        show_calls = _spy_show_image(monkeypatch, window)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+
+        _select_combo_method(window.method_combo, "simulate_protanopia")
+
+        expected_switched = registry.transfer_cached(
+            "simulate_protanopia", window.content_image, None
+        )
+        np.testing.assert_allclose(window.styled_image, expected_switched, atol=1e-6)
+        assert window._intensity_pending is False
+        assert window.update_timer.isActive() is False
+        assert window._intensity_worker_running is True
+        assert len(show_calls) == 1
+
+        _complete_captured_call(pending, 0)
+
+        np.testing.assert_allclose(window.styled_image, expected_switched, atol=1e-6)
+        assert len(show_calls) == 1
+        assert window._intensity_worker_running is False
+
+    def test_load_image_file_invalidates_in_flight_completion(self, qt_app, monkeypatch, tmp_path):
+        window = _make_daltonize_window(qt_app)
+        show_calls = _spy_show_image(monkeypatch, window)
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+
+        image_path = tmp_path / "replacement.png"
+        _write_test_image(image_path, seed=21, height=12, width=12)
+        window._load_image_file(str(image_path), "content", window.content_label)
+
+        loaded_image = window.content_image
+        assert loaded_image is not None
+        assert loaded_image.shape[:2] == (12, 12)
+        assert window.styled_image is None
+        assert window.result_image is None
+        assert window.result_label.text() == "No image loaded"
+        assert window.update_timer.isActive() is False
+        assert window._intensity_pending is False
+        assert len(show_calls) == 1
+        assert show_calls[0][1] is window.content_label
+
+        _complete_captured_call(pending, 0)
+
+        assert len(show_calls) == 1
+        assert window.content_image is loaded_image
+        assert window.styled_image is None
+        assert window.result_image is None
+        assert window.result_label.text() == "No image loaded"
+        assert window._intensity_worker_running is False
+
+    def test_close_event_invalidates_in_flight_completion_and_saves_config(
+        self, qt_app, monkeypatch, tmp_path
+    ):
+        from PyQt5.QtWidgets import QMessageBox
+
+        from colorcast.gui import StyleTransferApp
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        window = StyleTransferApp(
+            ColorCastConfig(default_method="daltonize_protanopia", preview_size=4),
+            config_path=config_path,
+        )
+        window.content_image = _sample_rgb(8, 8, seed=11)
+        window.apply_style_transfer()
+        show_calls = _spy_show_image(monkeypatch, window)
+        pending = _capture_run_in_thread(monkeypatch)
+        critical_calls = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda parent, title, msg: critical_calls.append((title, msg)),
+        )
+
+        window.update_intensity(50)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        assert window._intensity_worker_running is True
+        prior_styled = window.styled_image
+        prior_result = window.result_image
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+        window.close()
+
+        assert window._closing is True
+        assert window.update_timer.isActive() is False
+        assert window._intensity_pending is False
+        assert window._intensity_worker_running is True
+        saved = ColorCastConfig.load(config_path)
+        assert saved.default_intensity == pytest.approx(0.5)
+        assert saved.default_method == "daltonize_protanopia"
+
+        _complete_captured_call(pending, 0)
+
+        assert show_calls == []
+        assert critical_calls == []
+        assert window.styled_image is prior_styled
+        assert window.result_image is prior_result
+        assert window._intensity_worker_running is False
+
+    def test_close_discards_pending_follow_up_without_touching_widgets(
+        self, qt_app, monkeypatch, tmp_path
+    ):
+        from PyQt5.QtWidgets import QMessageBox
+
+        from colorcast.gui import StyleTransferApp
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        window = StyleTransferApp(
+            ColorCastConfig(default_method="daltonize_protanopia", preview_size=4),
+            config_path=config_path,
+        )
+        window.content_image = _sample_rgb(8, 8, seed=11)
+        window.apply_style_transfer()
+        show_calls = _spy_show_image(monkeypatch, window)
+        pending = _capture_run_in_thread(monkeypatch)
+        critical_calls = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "critical",
+            lambda parent, title, msg: critical_calls.append((title, msg)),
+        )
+
+        window.update_intensity(30)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        window.update_intensity(70)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert window._intensity_pending is True
+        prior_styled = window.styled_image
+        prior_result = window.result_image
+
+        window.update_timer.start(10_000)
+        assert window.update_timer.isActive() is True
+        window.close()
+
+        assert window._closing is True
+        assert window.update_timer.isActive() is False
+        assert window._intensity_pending is False
+        assert window._intensity_worker_running is True
+
+        _complete_captured_call(pending, 0)
+
+        assert len(pending) == 1
+        assert show_calls == []
+        assert critical_calls == []
+        assert window.styled_image is prior_styled
+        assert window.result_image is prior_result
+        assert window._intensity_worker_running is False
+
+    def test_show_after_close_resets_closing_and_allows_new_async_request(
+        self, qt_app, monkeypatch, tmp_path
+    ):
+        from colorcast.gui import StyleTransferApp
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        window = StyleTransferApp(
+            ColorCastConfig(default_method="daltonize_protanopia", preview_size=4),
+            config_path=config_path,
+        )
+        window.content_image = _sample_rgb(8, 8, seed=11)
+        window.apply_style_transfer()
+        window.show()
+        pending = _capture_run_in_thread(monkeypatch)
+
+        window.update_intensity(30)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 1
+        prior_styled = window.styled_image
+
+        window.close()
+        assert window._closing is True
+
+        window.show()
+        assert window._closing is False
+
+        _complete_captured_call(pending, 0)
+        assert window.styled_image is prior_styled
+        assert window._intensity_worker_running is False
+
+        window.update_intensity(60)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+        assert len(pending) == 2
+        assert window._intensity_worker_running is True
+        assert window._intensity_pending is False
+
+    def test_non_intensity_slider_uses_synchronous_blend(self, qt_app, monkeypatch):
+        import colorcast.gui as gui_module
+        from colorcast import blend_images
+        from colorcast.gui import StyleTransferApp
+
+        window = StyleTransferApp()
+        window.content_image = _sample_rgb(8, 8, seed=12)
+        window.style_image = _sample_rgb(8, 8, seed=13)
+        window.apply_style_transfer()
+        styled = window.styled_image
+        assert styled is not None
+        show_calls = _spy_show_image(monkeypatch, window)
+
+        def fail_run_in_thread(target, *, on_done=None):
+            raise AssertionError("blend methods must stay synchronous")
+
+        monkeypatch.setattr(gui_module, "_run_in_thread", fail_run_in_thread)
+
+        window.update_intensity(40)
+        window.update_timer.stop()
+        window.apply_intensity_blend()
+
+        expected = blend_images(window.content_image, styled, 0.4)
+        np.testing.assert_allclose(window.result_image, expected, atol=1e-6)
+        assert window.styled_image is styled
+        assert len(show_calls) == 1
+        assert show_calls[0][0] is window.result_image
+        assert show_calls[0][1] is window.result_label
+
+
 class TestGuiConfigIntegration:
     """Configuration values are applied at startup and persisted on close."""
 
@@ -649,7 +1336,7 @@ class TestMainConfigLoading:
         assert config.last_content_dir == "/content"
         assert captured["config_path"] == config_path
         assert config_path.exists()
-        assert not (tmp_path / "config.json.invalid").exists()
+        assert list(tmp_path.glob("config.json.invalid*")) == []
 
     def test_main_uses_defaults_when_config_missing(self, monkeypatch, tmp_path):
         from colorcast.utils.config import ColorCastConfig
@@ -668,6 +1355,9 @@ class TestMainConfigLoading:
             "{not valid json",
             json.dumps({"window_width": "wide"}),
             json.dumps({"max_image_dimension": 0}),
+            json.dumps({"default_intensity": float("nan")}),
+            json.dumps({"default_intensity": float("inf")}),
+            json.dumps({"default_intensity": float("-inf")}),
         ],
     )
     def test_main_uses_defaults_when_config_invalid(self, monkeypatch, tmp_path, content):
@@ -685,10 +1375,88 @@ class TestMainConfigLoading:
         assert backup_path.read_text(encoding="utf-8") == content
         assert sorted(path.name for path in tmp_path.iterdir()) == ["config.json.invalid"]
 
+    def test_main_preserves_existing_invalid_backup(self, monkeypatch, tmp_path):
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        existing_backup = tmp_path / "config.json.invalid"
+        existing_backup.write_text("{older invalid config", encoding="utf-8")
+        config_path.write_text("{new invalid config", encoding="utf-8")
+
+        captured = _run_main_with_captured_window(monkeypatch, config_path)
+
+        assert captured["config"] == ColorCastConfig()
+        assert not config_path.exists()
+        assert existing_backup.read_text(encoding="utf-8") == "{older invalid config"
+        new_backup = tmp_path / "config.json.invalid.1"
+        assert new_backup.read_text(encoding="utf-8") == "{new invalid config"
+        assert sorted(path.name for path in tmp_path.glob("config.json.invalid*")) == [
+            "config.json.invalid",
+            "config.json.invalid.1",
+        ]
+
+    def test_main_repeated_invalid_configs_keep_distinct_backups(self, monkeypatch, tmp_path):
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        contents = ["{first invalid", "{second invalid", "{third invalid"]
+        for content in contents:
+            config_path.write_text(content, encoding="utf-8")
+            captured = _run_main_with_captured_window(monkeypatch, config_path)
+            assert captured["config"] == ColorCastConfig()
+            assert not config_path.exists()
+
+        backups = sorted(tmp_path.glob("config.json.invalid*"))
+        assert [path.name for path in backups] == [
+            "config.json.invalid",
+            "config.json.invalid.1",
+            "config.json.invalid.2",
+        ]
+        assert [path.read_text(encoding="utf-8") for path in backups] == contents
+
+    def test_main_chooses_first_free_invalid_backup_suffix(self, monkeypatch, tmp_path):
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        (tmp_path / "config.json.invalid").write_text("{first backup", encoding="utf-8")
+        (tmp_path / "config.json.invalid.2").write_text("{third backup", encoding="utf-8")
+        config_path.write_text("{new invalid config", encoding="utf-8")
+
+        captured = _run_main_with_captured_window(monkeypatch, config_path)
+
+        assert captured["config"] == ColorCastConfig()
+        assert not config_path.exists()
+        assert (tmp_path / "config.json.invalid").read_text(encoding="utf-8") == "{first backup"
+        assert (tmp_path / "config.json.invalid.1").read_text(encoding="utf-8") == (
+            "{new invalid config"
+        )
+        assert (tmp_path / "config.json.invalid.2").read_text(encoding="utf-8") == ("{third backup")
+        assert not (tmp_path / "config.json.invalid.3").exists()
+
+    @pytest.mark.skipif(os.name != "posix", reason="symlinks require POSIX semantics")
+    def test_main_treats_dangling_symlink_backup_as_occupied(self, monkeypatch, tmp_path):
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        symlink_backup = tmp_path / "config.json.invalid"
+        symlink_backup.symlink_to(tmp_path / "missing-backup-target")
+        config_path.write_text("{new invalid config", encoding="utf-8")
+
+        captured = _run_main_with_captured_window(monkeypatch, config_path)
+
+        assert captured["config"] == ColorCastConfig()
+        assert symlink_backup.is_symlink()
+        assert not symlink_backup.exists()
+        assert (tmp_path / "config.json.invalid.1").read_text(encoding="utf-8") == (
+            "{new invalid config"
+        )
+
     def test_main_keeps_invalid_config_when_backup_fails(self, monkeypatch, tmp_path, caplog):
         from colorcast.utils.config import ColorCastConfig
 
         config_path = tmp_path / "config.json"
+        existing_backup = tmp_path / "config.json.invalid"
+        existing_backup.write_text("{earlier invalid config", encoding="utf-8")
         config_path.write_text("{not valid json", encoding="utf-8")
 
         def failing_replace(self, _target):
@@ -700,10 +1468,14 @@ class TestMainConfigLoading:
             captured = _run_main_with_captured_window(monkeypatch, config_path)
 
         assert captured["config"] == ColorCastConfig()
-        assert config_path.exists()
-        assert not (tmp_path / "config.json.invalid").exists()
+        assert config_path.read_text(encoding="utf-8") == "{not valid json"
+        assert existing_backup.read_text(encoding="utf-8") == "{earlier invalid config"
+        assert sorted(path.name for path in tmp_path.iterdir()) == [
+            "config.json",
+            "config.json.invalid",
+        ]
         messages = [record.getMessage() for record in caplog.records]
-        assert any("config.json.invalid" in message for message in messages)
+        assert any("config.json.invalid.1" in message for message in messages)
 
 
 class TestCompareMethodsFailureReporting:

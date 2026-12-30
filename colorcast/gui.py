@@ -94,13 +94,31 @@ def _ensure_save_extension(path: str, selected_filter: str, output_format: str) 
     return f"{path}.{_normalize_output_format(output_format)}"
 
 
+def _next_invalid_config_backup(config_path: Path) -> Path:
+    """Return the first unused invalid-config backup path for ``config_path``.
+
+    Candidate names are ``<name>.invalid``, ``<name>.invalid.1``,
+    ``<name>.invalid.2``, and so on, choosing the smallest free suffix.
+    Existing files and dangling symlinks are treated as occupied when the
+    path is selected.  Selection and the subsequent rename are separate
+    operations, so the choice is not atomic.
+    """
+    candidate = config_path.with_name(f"{config_path.name}.invalid")
+    suffix = 0
+    while candidate.exists() or candidate.is_symlink():
+        suffix += 1
+        candidate = config_path.with_name(f"{config_path.name}.invalid.{suffix}")
+    return candidate
+
+
 def _load_config(path: str | Path | None = None) -> ColorCastConfig:
     """Load configuration from disk, falling back to defaults on failure.
 
-    An invalid configuration file is renamed to ``<name>.invalid`` before
-    defaults are returned, so a later save does not overwrite the file that
-    failed to load.  A missing file returns defaults without creating a
-    backup.
+    On failure, the invalid file is moved to the first currently unused
+    backup name among ``<name>.invalid``, ``<name>.invalid.1``,
+    ``<name>.invalid.2``, and so on before defaults are returned.  If the
+    move fails, the original file is left in place and a later save can
+    replace it.  A missing file returns defaults without creating a backup.
     """
     config_path = Path(path) if path is not None else ColorCastConfig.get_config_path()
     try:
@@ -109,7 +127,7 @@ def _load_config(path: str | Path | None = None) -> ColorCastConfig:
         logger.info("No configuration file at %s; using defaults", config_path)
         return ColorCastConfig()
     except (OSError, ValueError, TypeError) as e:
-        backup_path = config_path.with_name(f"{config_path.name}.invalid")
+        backup_path = _next_invalid_config_backup(config_path)
         try:
             config_path.replace(backup_path)
         except OSError as backup_error:
@@ -470,7 +488,11 @@ def _run_in_thread(
         finally:
             signals.finished.emit()
 
-    Thread(target=_worker, daemon=True).start()
+    try:
+        Thread(target=_worker, daemon=True).start()
+    except Exception:
+        _LIVE_WORKER_SIGNALS.discard(signals)
+        raise
 
 
 class StyleTransferApp(QWidget):
@@ -500,6 +522,10 @@ class StyleTransferApp(QWidget):
         self._preview_size: int = cfg.preview_size
         self._intensity: float = min(max(float(cfg.default_intensity), 0.0), 1.0)
         self._slider_debounce_ms: int = cfg.slider_debounce_ms
+        self._intensity_request_id: int = 0
+        self._intensity_worker_running: bool = False
+        self._intensity_pending: bool = False
+        self._closing: bool = False
 
         self.content_image: np.ndarray | None = None
         self.style_image: np.ndarray | None = None
@@ -726,6 +752,8 @@ class StyleTransferApp(QWidget):
         try:
             img, meta = load_image_with_meta(path, max_dimension=self._config.max_image_dimension)
             self.update_timer.stop()
+            self._intensity_request_id += 1
+            self._intensity_pending = False
             self.styled_image = None
             self.result_image = None
             self.result_label.clear()
@@ -800,13 +828,68 @@ class StyleTransferApp(QWidget):
     def update_intensity(self, value: int) -> None:
         """Update intensity slider value and trigger debounced update.
 
+        Bumping the request id at entry invalidates any in-flight
+        asynchronous intensity transfer so its result cannot be displayed.
+
         Args:
             value: Slider value (0-100)
         """
+        self._intensity_request_id += 1
         self.intensity = value / 100.0
         self.intensity_label.setText(f"{value}%")
         if self.content_image is not None and self.styled_image is not None:
             self.update_timer.start(self._slider_debounce_ms)
+
+    def _start_intensity_transfer(self) -> None:
+        """Start an asynchronous intensity-aware transfer for the current state."""
+        self.update_timer.stop()
+        if self._closing or self._intensity_worker_running:
+            return
+        content = self.content_image
+        if content is None or self.styled_image is None:
+            return
+        method_id = self.transfer_method
+        style = self.style_image
+        intensity = self.intensity
+        request_id = self._intensity_request_id
+        self._intensity_worker_running = True
+        result: np.ndarray | None = None
+        error: Exception | None = None
+
+        def _compute() -> None:
+            nonlocal result, error
+            try:
+                result = registry.transfer_cached(method_id, content, style, intensity=intensity)
+            except Exception as e:  # noqa: BLE001 - logged and reported on the GUI thread
+                error = e
+
+        def _on_done() -> None:
+            self._intensity_worker_running = False
+            if error is not None:
+                logger.error("Style transfer failed: %s", error)
+            if self._closing:
+                return
+            stale = request_id != self._intensity_request_id
+            if stale or self._intensity_pending:
+                if self._intensity_pending:
+                    self._intensity_pending = False
+                    self._start_intensity_transfer()
+                return
+            if error is not None:
+                QMessageBox.critical(self, "Error", f"Failed to apply style transfer: {str(error)}")
+                return
+            if result is not None:
+                self.styled_image = result
+                self.result_image = result
+                self.show_image(result, self.result_label)
+
+        try:
+            _run_in_thread(_compute, on_done=_on_done)
+        except Exception as e:  # noqa: BLE001 - reported on the GUI thread
+            self._intensity_worker_running = False
+            self._intensity_pending = False
+            logger.error("Style transfer failed: %s", e)
+            QMessageBox.critical(self, "Error", f"Failed to apply style transfer: {str(e)}")
 
     def apply_intensity_blend(self) -> None:
         """Apply the current intensity to the result image."""
@@ -815,7 +898,13 @@ class StyleTransferApp(QWidget):
             if "intensity" in method.parameters:
                 # These methods apply the slider value internally, so a
                 # second blend from the original image would double-apply it.
-                self.apply_style_transfer()
+                # Run the transfer off the GUI thread and coalesce updates.
+                if self._closing:
+                    return
+                if self._intensity_worker_running:
+                    self._intensity_pending = True
+                else:
+                    self._start_intensity_transfer()
                 return
             self.result_image = blend_images(self.content_image, self.styled_image, self.intensity)
             self.show_image(self.result_image, self.result_label)
@@ -836,6 +925,9 @@ class StyleTransferApp(QWidget):
             # Unknown method id; leave the current method unchanged.
             logger.error("Unknown transfer method selected: %s", data)
             return
+        self.update_timer.stop()
+        self._intensity_pending = False
+        self._intensity_request_id += 1
         self.transfer_method = data
 
         # The slider label comes from method metadata: it reads as
@@ -865,6 +957,9 @@ class StyleTransferApp(QWidget):
 
     def apply_style_transfer(self) -> None:
         """Apply selected style transfer method to images."""
+        self.update_timer.stop()
+        self._intensity_request_id += 1
+        self._intensity_pending = False
         method = registry.get_method(self.transfer_method)
         has_content = self.content_image is not None
         has_style = self.style_image is not None
@@ -909,6 +1004,9 @@ class StyleTransferApp(QWidget):
 
     def clear_images(self) -> None:
         """Clear all loaded and processed images."""
+        self.update_timer.stop()
+        self._intensity_request_id += 1
+        self._intensity_pending = False
         self.content_image = None
         self.style_image = None
         self.result_image = None
@@ -965,8 +1063,17 @@ class StyleTransferApp(QWidget):
             target = self._config_path or ColorCastConfig.get_config_path()
             logger.warning("Could not save configuration to %s: %s", target, e)
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """Re-enable asynchronous work when the window is shown again."""
+        self._closing = False
+        super().showEvent(event)
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        """Save configuration when the window closes."""
+        """Save configuration and discard pending and in-flight intensity work on close."""
+        self._closing = True
+        self.update_timer.stop()
+        self._intensity_request_id += 1
+        self._intensity_pending = False
         self.save_config()
         super().closeEvent(event)
 
