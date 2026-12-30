@@ -121,7 +121,7 @@ Core requirements (installed with `pip install colorcast`):
 
 - Python 3.10+
 - NumPy >= 1.20.0
-- scikit-image >= 0.19.0
+- scikit-image >= 0.20.0
 - SciPy >= 1.7.0
 
 Optional extras:
@@ -455,9 +455,9 @@ python scripts/generate_stimuli.py --check
 python scripts/daltonization_efficacy.py
 ```
 
-`python scripts/generate_stimuli.py` regenerates the synthetic stimuli deterministically from the pinned seed and rewrites the manifest. Open [notebooks/daltonization_efficacy.ipynb](notebooks/daltonization_efficacy.ipynb) to reproduce the headline efficacy table. Stimulus provenance, licensing, and regeneration details are in [scripts/stimuli/README.md](scripts/stimuli/README.md).
+`python scripts/generate_stimuli.py` regenerates the synthetic stimuli deterministically from the pinned seed and, by default, verifies every file on disk against `SHA256SUMS.txt`, failing without rewriting the manifest on any mismatch or missing, unexpected, or malformed entry; pass `--update` to re-pin the manifest after an intended stimulus change. Open [notebooks/daltonization_efficacy.ipynb](notebooks/daltonization_efficacy.ipynb) to reproduce the headline efficacy table. Stimulus provenance, licensing, and regeneration details are in [scripts/stimuli/README.md](scripts/stimuli/README.md).
 
-The notebook evaluates the fixed-gain Daltonization implementation shipped in v2.6.0, which uses fixed Lab shifts rather than per-image optimization. Its figures report what that implementation achieves on this stimulus set, including its limits, and serve as a baseline for future correction methods.
+The notebook evaluates the fixed-gain Daltonization implementation shipped in v3.0.0, which uses fixed Lab shifts rather than per-image optimization. Its figures report what that implementation achieves on this stimulus set, including its limits, and serve as a baseline for future correction methods.
 
 ## Technical Details
 

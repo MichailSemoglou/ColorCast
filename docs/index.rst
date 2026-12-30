@@ -86,9 +86,7 @@ API Documentation
 -----------------
 
 Sphinx configuration lives in ``docs/conf.py`` and reads the package version
-from ``colorcast/_version.py``. The API reference is generated from the
-Google-style docstrings in the source tree. To build the HTML documentation
-locally:
+from ``colorcast/_version.py``. To build the HTML documentation locally:
 
 .. code-block:: bash
 
