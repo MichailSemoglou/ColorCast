@@ -648,6 +648,8 @@ class TestMainConfigLoading:
         assert config.output_format == "jpg"
         assert config.last_content_dir == "/content"
         assert captured["config_path"] == config_path
+        assert config_path.exists()
+        assert not (tmp_path / "config.json.invalid").exists()
 
     def test_main_uses_defaults_when_config_missing(self, monkeypatch, tmp_path):
         from colorcast.utils.config import ColorCastConfig
@@ -658,12 +660,14 @@ class TestMainConfigLoading:
 
         assert captured["config"] == ColorCastConfig()
         assert captured["config_path"] == config_path
+        assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize(
         "content",
         [
             "{not valid json",
             json.dumps({"window_width": "wide"}),
+            json.dumps({"max_image_dimension": 0}),
         ],
     )
     def test_main_uses_defaults_when_config_invalid(self, monkeypatch, tmp_path, content):
@@ -671,11 +675,35 @@ class TestMainConfigLoading:
 
         config_path = tmp_path / "config.json"
         config_path.write_text(content, encoding="utf-8")
+        backup_path = tmp_path / "config.json.invalid"
 
         captured = _run_main_with_captured_window(monkeypatch, config_path)
 
         assert captured["config"] == ColorCastConfig()
         assert captured["config_path"] == config_path
+        assert not config_path.exists()
+        assert backup_path.read_text(encoding="utf-8") == content
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["config.json.invalid"]
+
+    def test_main_keeps_invalid_config_when_backup_fails(self, monkeypatch, tmp_path, caplog):
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        config_path.write_text("{not valid json", encoding="utf-8")
+
+        def failing_replace(self, _target):
+            raise OSError("backup blocked")
+
+        monkeypatch.setattr(Path, "replace", failing_replace)
+
+        with caplog.at_level(logging.WARNING, logger="colorcast.gui"):
+            captured = _run_main_with_captured_window(monkeypatch, config_path)
+
+        assert captured["config"] == ColorCastConfig()
+        assert config_path.exists()
+        assert not (tmp_path / "config.json.invalid").exists()
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("config.json.invalid" in message for message in messages)
 
 
 class TestCompareMethodsFailureReporting:

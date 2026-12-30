@@ -95,7 +95,13 @@ def _ensure_save_extension(path: str, selected_filter: str, output_format: str) 
 
 
 def _load_config(path: str | Path | None = None) -> ColorCastConfig:
-    """Load configuration from disk, falling back to defaults on failure."""
+    """Load configuration from disk, falling back to defaults on failure.
+
+    An invalid configuration file is renamed to ``<name>.invalid`` before
+    defaults are returned, so a later save does not overwrite the file that
+    failed to load.  A missing file returns defaults without creating a
+    backup.
+    """
     config_path = Path(path) if path is not None else ColorCastConfig.get_config_path()
     try:
         return ColorCastConfig.load(config_path)
@@ -103,11 +109,24 @@ def _load_config(path: str | Path | None = None) -> ColorCastConfig:
         logger.info("No configuration file at %s; using defaults", config_path)
         return ColorCastConfig()
     except (OSError, ValueError, TypeError) as e:
-        logger.warning(
-            "Ignoring invalid configuration at %s (%s); using defaults",
-            config_path,
-            e,
-        )
+        backup_path = config_path.with_name(f"{config_path.name}.invalid")
+        try:
+            config_path.replace(backup_path)
+        except OSError as backup_error:
+            logger.warning(
+                "Ignoring invalid configuration at %s (%s); could not move it to %s (%s)",
+                config_path,
+                e,
+                backup_path,
+                backup_error,
+            )
+        else:
+            logger.warning(
+                "Ignoring invalid configuration at %s (%s); moved it to %s",
+                config_path,
+                e,
+                backup_path,
+            )
         return ColorCastConfig()
 
 
