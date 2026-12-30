@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from colorcast.processing.batch import BatchProcessor
+from colorcast.processing.batch import DEFAULT_IMAGE_PATTERNS, BatchProcessor
 from colorcast.processing.image_loader import save_image
 from colorcast.processing.transfer_methods import match_histograms_multichannel
 
@@ -178,6 +178,34 @@ class TestBatchProcessor:
 
         assert len(results) == 3
         assert {path.name for path in results} == {f"styled_{name}" for name in names}
+
+    def test_default_patterns_include_uppercase_extensions(
+        self, tmp_path, sample_image, sample_style_image
+    ):
+        """pattern=None processes uppercase image extensions and ignores other files."""
+        content_dir = tmp_path / "content"
+        content_dir.mkdir()
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        names = ("image_1.PNG", "image_2.JPG", "image_3.JPEG")
+        for name in names:
+            save_image(sample_image, str(content_dir / name))
+        (content_dir / "notes.TXT").write_text("not an image", encoding="utf-8")
+        save_image(sample_style_image, str(tmp_path / "style.jpg"))
+
+        assert len(DEFAULT_IMAGE_PATTERNS) == 12
+
+        processor = BatchProcessor(transfer_method=match_histograms_multichannel)
+        results = processor.process_directory(
+            content_dir=content_dir,
+            style_image=tmp_path / "style.jpg",
+            output_dir=output_dir,
+            pattern=None,
+        )
+
+        assert {path.name for path in results} == {f"styled_{name}" for name in names}
+        assert processor.failed_files == []
 
     def test_pattern_none_uses_default_patterns(self, tmp_path, sample_image, sample_style_image):
         """pattern=None selects non-JPEG formats such as PNG."""

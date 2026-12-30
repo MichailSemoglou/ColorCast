@@ -13,8 +13,11 @@ from colorcast.utils.validators_enhanced import ALLOWED_IMAGE_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
-#: Default glob patterns covering every supported image extension.
-DEFAULT_IMAGE_PATTERNS: tuple[str, ...] = tuple(f"*{ext}" for ext in ALLOWED_IMAGE_EXTENSIONS)
+#: Default glob patterns covering every supported image extension in lower
+#: and upper case.
+DEFAULT_IMAGE_PATTERNS: tuple[str, ...] = tuple(
+    pattern for ext in ALLOWED_IMAGE_EXTENSIONS for pattern in (f"*{ext}", f"*{ext.upper()}")
+)
 
 
 class BatchProcessor:
@@ -68,7 +71,7 @@ class BatchProcessor:
             output_dir: Directory for results
             pattern: Glob pattern or iterable of glob patterns to match.
                 When None, uses :data:`DEFAULT_IMAGE_PATTERNS`, which covers
-                every supported image extension.
+                every supported image extension in lower and upper case.
 
         Returns:
             List of output file paths
