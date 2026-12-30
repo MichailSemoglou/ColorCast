@@ -26,9 +26,10 @@ all pinned by SHA-256 in `SHA256SUMS.txt`.
 - **Plates.** Pseudoisochromatic (Ishihara-style) dot plates, one per
   deficiency. Dot colors are sampled along the confusion direction of the
   target deficiency, derived from the null direction of the projection matrix
-  in `ColorBlindSimulator`, so the digit is separated by more than 40 ΔE00
-  for trichromats and collapses below 0.01 ΔE00 under the matched
-  simulation. They are the calibrated input for the confusion-pair metric.
+  in `ColorBlindSimulator`, so the anchor and mean separations exceed
+  40 ΔE00 for trichromats, while the mean simulated separation is below
+  0.01 ΔE00 under the matched simulation. They are the calibrated input
+  for the confusion-pair metric.
 - **Natural.** A six-image slice of the CQ100 color-quantization benchmark
   (768×512 photographs), one image from each of six CQ100 categories, chosen
   for varied color content: `chili_peppers` (market bowls heavy in saturated
@@ -50,10 +51,11 @@ all pinned by SHA-256 in `SHA256SUMS.txt`.
   reproducible from `scripts/generate_stimuli.py` with the pinned seed
   (`SEED = 2026_08_10`).
 - The six natural images come from CQ100, a color-quantization benchmark
-  released under CC BY-SA 4.0 (Celebi & Pérez-Delgado, 2023, 2024). Every
-  photograph is redistributable under the license its author granted on
-  Wikimedia Commons, verified against the Commons file pages on 11 August
-  2026:
+  (Celebi & Pérez-Delgado, 2023, 2024). The dataset on Mendeley Data is
+  licensed CC BY 4.0, while the 2023 Journal of Electronic Imaging article
+  is licensed CC BY-SA 4.0. Every photograph is redistributable under the
+  license its author granted on Wikimedia Commons, verified against the
+  Commons file pages on 11 August 2026:
 
   | File                          | Author               | License                                                         | Source                                                                                                                                                                    |
   | ----------------------------- | -------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -66,18 +68,18 @@ all pinned by SHA-256 in `SHA256SUMS.txt`.
 
   All six files derive from the CQ100 PPM artifacts, not directly from the
   Commons originals; the processing steps are documented under “Conversion
-  chain”. The converted files remain under the licenses above, which also
-  satisfies the ShareAlike condition of the CC BY-SA entries. The table is
-  the attribution those licenses require; keep it with any redistribution of
-  these files. Each file is pinned here by SHA-256.
+  chain”. The converted files remain under the per-image licenses in the
+  table, which satisfies the ShareAlike condition of the CC BY-SA entries.
+  The table is the attribution those licenses require; keep it with any
+  redistribution of these files. Each file is pinned here by SHA-256.
 
   References:
-  - Celebi, M. E., & Pérez-Delgado, M. L. (2023). CQ100: A high-quality
-    image dataset for color quantization research. _Journal of Electronic
-    Imaging_, _32_(3), Article 033019.
+  - Celebi, M. E., & Pérez-Delgado, M. L. (2023). “CQ100: A high-quality
+    image dataset for color quantization research.” Journal of Electronic
+    Imaging, 32(3), Article 033019.
     https://doi.org/10.1117/1.JEI.32.3.033019
-  - Celebi, M. E., & Pérez-Delgado, M. L. (2024). _CQ100: A high-quality
-    image dataset for color quantization research_ (Version 4) [Data set].
+  - Celebi, M. E., & Pérez-Delgado, M. L. (2024). “CQ100: A high-quality
+    image dataset for color quantization research” (Version 4) [Data set].
     Mendeley Data. https://doi.org/10.17632/vw5ys9hfxw.4
 
 ## Conversion chain
