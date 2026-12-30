@@ -16,7 +16,7 @@ from colorcast._version import __version__
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = 'ColorCast'
-copyright = '2025–2026, Michail Semoglou'
+copyright = '2025-2026, Michail Semoglou'
 author = 'Michail Semoglou'
 release = __version__
 version = __version__
