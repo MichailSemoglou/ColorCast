@@ -1477,6 +1477,67 @@ class TestMainConfigLoading:
         messages = [record.getMessage() for record in caplog.records]
         assert any("config.json.invalid.1" in message for message in messages)
 
+    def test_load_config_handles_backup_selection_failure(self, monkeypatch, tmp_path, caplog):
+        import colorcast.gui as gui_module
+        from colorcast.utils.config import ColorCastConfig
+
+        config_path = tmp_path / "config.json"
+        invalid_content = json.dumps({"window_width": "wide"})
+        config_path.write_text(invalid_content, encoding="utf-8")
+
+        def failing_select(_path):
+            raise PermissionError("backup selection denied")
+
+        monkeypatch.setattr(gui_module, "_next_invalid_config_backup", failing_select)
+
+        with caplog.at_level(logging.WARNING, logger="colorcast.gui"):
+            config = gui_module._load_config(config_path)
+
+        assert config == ColorCastConfig()
+        assert config_path.read_text(encoding="utf-8") == invalid_content
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["config.json"]
+        warnings = [
+            record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+        ]
+        assert any(
+            "window_width: expected int" in message and "backup selection denied" in message
+            for message in warnings
+        )
+
+
+class TestRunInThread:
+    """The real worker launcher runs off-thread and completes on the GUI thread."""
+
+    def test_worker_runs_off_thread_and_completion_runs_on_gui_thread(self, qt_app):
+        import threading
+        import time
+
+        import colorcast.gui as gui_module
+
+        gui_thread_id = threading.get_ident()
+        live_before = set(gui_module._LIVE_WORKER_SIGNALS)
+        target_thread_ids = []
+        on_done_thread_ids = []
+
+        def target():
+            target_thread_ids.append(threading.get_ident())
+
+        def on_done():
+            on_done_thread_ids.append(threading.get_ident())
+
+        gui_module._run_in_thread(target, on_done=on_done)
+
+        deadline = time.monotonic() + 5.0
+        while not on_done_thread_ids and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.005)
+
+        assert target_thread_ids, "worker target did not run"
+        assert target_thread_ids[0] != gui_thread_id
+        assert on_done_thread_ids, "on_done did not run"
+        assert on_done_thread_ids == [gui_thread_id]
+        assert set(gui_module._LIVE_WORKER_SIGNALS) == live_before
+
 
 class TestCompareMethodsFailureReporting:
     """CompareMethodsDialog reports failed methods and logs their tracebacks."""

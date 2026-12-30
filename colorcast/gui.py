@@ -116,9 +116,11 @@ def _load_config(path: str | Path | None = None) -> ColorCastConfig:
 
     On failure, the invalid file is moved to the first currently unused
     backup name among ``<name>.invalid``, ``<name>.invalid.1``,
-    ``<name>.invalid.2``, and so on before defaults are returned.  If the
-    move fails, the original file is left in place and a later save can
-    replace it.  A missing file returns defaults without creating a backup.
+    ``<name>.invalid.2``, and so on before defaults are returned.  If backup
+    path selection or the move fails, the original file is left in place, a
+    warning is logged, and defaults are still returned; a later save can
+    replace the original file.  A missing file returns defaults without
+    creating a backup.
     """
     config_path = Path(path) if path is not None else ColorCastConfig.get_config_path()
     try:
@@ -127,17 +129,27 @@ def _load_config(path: str | Path | None = None) -> ColorCastConfig:
         logger.info("No configuration file at %s; using defaults", config_path)
         return ColorCastConfig()
     except (OSError, ValueError, TypeError) as e:
-        backup_path = _next_invalid_config_backup(config_path)
+        backup_path: Path | None = None
         try:
+            backup_path = _next_invalid_config_backup(config_path)
             config_path.replace(backup_path)
         except OSError as backup_error:
-            logger.warning(
-                "Ignoring invalid configuration at %s (%s); could not move it to %s (%s)",
-                config_path,
-                e,
-                backup_path,
-                backup_error,
-            )
+            if backup_path is None:
+                logger.warning(
+                    "Ignoring invalid configuration at %s (%s); could not choose a "
+                    "backup path (%s)",
+                    config_path,
+                    e,
+                    backup_error,
+                )
+            else:
+                logger.warning(
+                    "Ignoring invalid configuration at %s (%s); could not move it to %s (%s)",
+                    config_path,
+                    e,
+                    backup_path,
+                    backup_error,
+                )
         else:
             logger.warning(
                 "Ignoring invalid configuration at %s (%s); moved it to %s",
