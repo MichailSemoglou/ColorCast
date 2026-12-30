@@ -59,6 +59,15 @@ def _make_error_map(
     )
 
 
+def _suptitle_text(fig):
+    """Return the figure suptitle text on Matplotlib 3.5 and newer."""
+    getter = getattr(fig, "get_suptitle", None)
+    if callable(getter):
+        return getter()
+    suptitle = getattr(fig, "_suptitle", None)
+    return "" if suptitle is None else suptitle.get_text()
+
+
 class TestColorBlindSimulator:
     """Tests for ColorBlindSimulator."""
 
@@ -319,7 +328,7 @@ class TestErrorMap:
         error_map = get_error_map(original, simulated)
         fig = plot_error_heatmap(error_map, original, simulated)
         try:
-            assert fig.get_suptitle() == "Color-Blindness Error Map"
+            assert _suptitle_text(fig) == "Color-Blindness Error Map"
             titled_axes = [ax for ax in fig.axes if ax.get_title()]
             assert len(titled_axes) == 4
             assert titled_axes[0].get_title() == "Original"

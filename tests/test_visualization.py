@@ -41,6 +41,15 @@ def _image_array(ax):
     return np.asarray(ax.images[0].get_array())
 
 
+def _suptitle_text(fig):
+    """Return the figure suptitle text on Matplotlib 3.5 and newer."""
+    getter = getattr(fig, "get_suptitle", None)
+    if callable(getter):
+        return getter()
+    suptitle = getattr(fig, "_suptitle", None)
+    return "" if suptitle is None else suptitle.get_text()
+
+
 class TestVisualizeTransferResult:
     """Tests for visualize_transfer_result."""
 
@@ -56,7 +65,7 @@ class TestVisualizeTransferResult:
         )
 
         assert isinstance(fig, Figure)
-        assert fig.get_suptitle() == "Color Transfer Analysis"
+        assert _suptitle_text(fig) == "Color Transfer Analysis"
         axes = _axes_by_title(fig)
         assert set(axes) == {"Source Image", "Reference (Style) Image", "Result (Method)"}
         np.testing.assert_allclose(_image_array(axes["Source Image"]), source)
@@ -212,7 +221,7 @@ class TestVisualizeMethodComparison:
         )
 
         assert isinstance(fig, Figure)
-        assert fig.get_suptitle() == "Transfer Method Comparison"
+        assert _suptitle_text(fig) == "Transfer Method Comparison"
         axes = _axes_by_title(fig)
         assert set(axes) == {
             "Reference Image",
@@ -308,7 +317,7 @@ class TestVisualizeColorChannels:
         fig = visualize_color_channels(image, title="Channels")
 
         assert isinstance(fig, Figure)
-        assert fig.get_suptitle() == "Channels"
+        assert _suptitle_text(fig) == "Channels"
         axes = _axes_by_title(fig)
         assert set(axes) == {"RGB", "Red", "Green", "Blue"}
         np.testing.assert_allclose(_image_array(axes["RGB"]), image)
