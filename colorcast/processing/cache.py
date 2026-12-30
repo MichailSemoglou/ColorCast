@@ -27,10 +27,10 @@ class StyleTransferCache:
             max_size: Maximum number of styled images to cache
 
         Raises:
-            ValueError: If ``max_size`` is less than 1
+            ValueError: If ``max_size`` is not an integer of at least 1
         """
-        if max_size < 1:
-            raise ValueError(f"max_size must be at least 1, got {max_size}")
+        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
+            raise ValueError(f"max_size must be an integer of at least 1, got {max_size!r}")
         self.max_size = max_size
         self.cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.hits = 0

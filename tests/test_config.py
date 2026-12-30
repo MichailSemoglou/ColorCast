@@ -167,6 +167,13 @@ class TestColorCastConfigPersistence:
         path.write_text(json.dumps({"max_image_dimension": 12000}), encoding="utf-8")
         assert ColorCastConfig.load(path).max_image_dimension == 12000
 
+    @pytest.mark.parametrize("value", [0, -1, -4096])
+    def test_load_rejects_non_positive_max_image_dimension(self, tmp_path: Path, value):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"max_image_dimension": value}), encoding="utf-8")
+        with pytest.raises(ValueError, match="max_image_dimension.*positive integer or None"):
+            ColorCastConfig.load(path)
+
     @pytest.mark.parametrize("value", ["1024", 12.5, True, -1.0])
     def test_load_rejects_invalid_max_image_dimension_types(self, tmp_path: Path, value):
         path = tmp_path / "config.json"

@@ -163,7 +163,8 @@ class ColorCastConfig:
         silently ignored so configuration written by another version remains
         loadable.  Values for known fields must match their declared types;
         integer values are accepted for floating-point fields because JSON
-        does not distinguish the two numeric types.
+        does not distinguish the two numeric types.  ``max_image_dimension``
+        must be ``None`` or a positive integer.
 
         Missing or invalid files are not replaced with defaults here.  Callers
         that need fallback behavior, such as the GUI entry point, catch the
@@ -183,6 +184,8 @@ class ColorCastConfig:
             UnicodeDecodeError: If the file is not valid UTF-8.
             TypeError: If the top-level JSON value is not an object, or a
                 known field has an incompatible value type.
+            ValueError: If ``max_image_dimension`` is not ``None`` and is
+                less than 1.
         """
         resolved = Path(path) if path is not None else cls.get_config_path()
         raw = json.loads(resolved.read_text(encoding="utf-8"))
@@ -200,6 +203,10 @@ class ColorCastConfig:
                 filtered[key] = float(value)
                 continue
             if _matches_type(value, expected):
+                if key == "max_image_dimension" and value is not None and value < 1:
+                    raise ValueError(
+                        f"max_image_dimension: expected a positive integer or None, got {value!r}"
+                    )
                 filtered[key] = value
             else:
                 raise TypeError(

@@ -18,13 +18,17 @@ class TestStyleTransferCache:
         assert cache.size() == 0
         assert cache.max_size == 5
 
-    def test_cache_max_size_must_be_positive(self):
-        """A non-positive max_size is rejected at construction."""
-        with pytest.raises(ValueError, match="max_size"):
-            StyleTransferCache(max_size=0)
+    @pytest.mark.parametrize(
+        "max_size",
+        [0, -1, 2.5, float("nan"), float("inf"), True, "3", None],
+    )
+    def test_cache_max_size_must_be_positive(self, max_size):
+        """A non-positive or non-integer max_size is rejected at construction."""
+        expected = f"max_size must be an integer of at least 1, got {max_size!r}"
+        with pytest.raises(ValueError) as exc_info:
+            StyleTransferCache(max_size=max_size)
 
-        with pytest.raises(ValueError, match="max_size"):
-            StyleTransferCache(max_size=-1)
+        assert str(exc_info.value) == expected
 
     def test_cache_get_miss(self):
         """Test cache miss returns None."""
