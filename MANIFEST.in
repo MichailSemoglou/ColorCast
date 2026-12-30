@@ -14,8 +14,12 @@ recursive-include docs *.rst *.py
 # Include tests
 recursive-include tests *.py
 
-# Include reference images (for README screenshots)
-graft imgs
+# Include scripts, stimulus data, and notebooks used by shipped tests
+recursive-include scripts *.py *.md *.png *.txt
+recursive-include notebooks *.ipynb
+
+# README images are hosted on raw.githubusercontent.com, so the local imgs/
+# screenshots are not shipped in the sdist.
 
 # Include GUI assets (combo box chevron)
 recursive-include colorcast/assets *.png
