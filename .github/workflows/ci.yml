@@ -58,6 +58,7 @@ jobs:
         run: pip install .
       - name: Verify core imports and CLI
         run: |
+          cd "$(mktemp -d)"
           python -c "from colorcast import daltonize"
           python -c "from colorcast.analysis import get_error_map, make_appearance_space"
           python -m colorcast --help
