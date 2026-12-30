@@ -1,7 +1,7 @@
 ColorCast Documentation
 =======================
 
-.. image:: https://img.shields.io/badge/version-|release|-blue.svg
+.. image:: https://img.shields.io/badge/version-3.0.0-blue.svg
    :target: https://github.com/MichailSemoglou/ColorCast
    :alt: Version
 

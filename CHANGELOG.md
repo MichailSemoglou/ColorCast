@@ -8,7 +8,7 @@
 - `scripts/generate_stimuli.py` regenerates the synthetic stimuli deterministically (pinned seed) and writes the manifest; `--check` verifies the committed set on disk.
 - `scripts/daltonization_efficacy.py` rewritten around the stimulus set: per-deficiency improved, worsened, and unchanged pixel counts at a one-JND (1.0 ΔE00) threshold, a confusion-pair metric counting sampled pixel pairs that trichromats separate but dichromats collapse before and after correction, with recovery measured from the same pair masks (`before_mask & ~after_mask`) so pairs the correction newly collapses never mask recovery or produce a negative rate, the report printing the recovered-pair count next to the bounded rate, and per-category pooling. `evaluate_method` accepts any `(image, deficiency) -> image` callable so third-party daltonization methods can be scored on the same set as a reference benchmark.
 - `notebooks/daltonization_efficacy.ipynb` reproduces the headline efficacy table.
-- 26 test functions (32 collected cases) in `tests/test_daltonization_efficacy.py` covering plate calibration, metric known answers, evaluation determinism, the on-disk manifest, and a drift guard that keeps the reproduction notebook’s committed output identical to the harness report.
+- 27 test functions (33 collected cases) in `tests/test_daltonization_efficacy.py` covering plate calibration, metric known answers, evaluation determinism, the on-disk manifest, and a drift guard that keeps the reproduction notebook’s committed output identical to the harness report.
 - The GUI automatically saves the configuration when the window closes, persisting the default method, default intensity, and window size.
 - The GUI remembers the last content and style directories used for image loading, stores them in `ColorCastConfig`, and starts file dialogs in those directories.
 
@@ -21,6 +21,8 @@
 - `daltonize` and `apply_daltonization` treat `intensity=0` as the uncorrected simulated baseline.
 - `StyleTransferCache` keys hash the image shape, dtype, and full pixel contents.
 - `apply_curve(values, "contrast")` now applies a linear contrast stretch around a 0.5 midpoint with clipping to `[0, 1]`, replacing the previous gamma-0.8 brightening curve; the `lut_contrast` transfer method uses the updated behavior.
+- `rank_methods` now excludes identity methods (zero `color_distance`) only when `primary_metric == "color_distance"`; for `ssim`, `psnr`, and `histogram_distance`, identity methods remain ranked, and `find_best_method` can select them for those metrics.
+- `validate_image_array` now defaults `max_dimension` to `None` (no default side-length cap) and skips the default `dtype_range` check for integer dtypes, so integer images are validated by their dtype instead of against `(0.0, 1.0)`.
 
 ### Fixed
 
