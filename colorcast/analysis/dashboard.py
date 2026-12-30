@@ -1,12 +1,16 @@
-"""CVD accessibility dashboard — compare all three deficiencies at once.
+"""CVD accessibility dashboard - compare all three deficiencies at once.
 
 Public API
 ----------
-- :class:`DashboardResult` — container for original, three simulations, three
+- :data:`DEFICIENCIES` - tuple of supported deficiency names.
+- :data:`DEFICIENCY_LABELS` - display labels keyed by deficiency name.
+- :func:`heatmap_title` - compact display title for a deficiency heatmap.
+- :class:`DashboardResult` - container for original, three simulations, three
   error maps, and per-deficiency summary statistics.
-- :func:`compute_dashboard` — run all three CVD simulations and error maps
+- :func:`compute_dashboard` - run all three CVD simulations and error maps
   in parallel and return a :class:`DashboardResult`.
-- :func:`generate_dashboard_report` — render the dashboard as a full-
+- :func:`format_summary_table` - format the summary as a text table.
+- :func:`generate_dashboard_report` - render the dashboard as a full-
   resolution Matplotlib figure and save to a file.
 """
 
@@ -14,6 +18,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -21,17 +27,44 @@ from colorcast.analysis.appearance import AppearanceSpace
 from colorcast.analysis.error_map import ErrorMap, get_error_map
 from colorcast.processing.simulation import ColorBlindSimulator
 
-_DEFICIENCIES: tuple[str, ...] = ("protanopia", "deuteranopia", "tritanopia")
-_DEFICIENCY_LABELS: dict[str, str] = {
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+
+DEFICIENCIES: tuple[str, ...] = ("protanopia", "deuteranopia", "tritanopia")
+DEFICIENCY_LABELS: dict[str, str] = {
     "protanopia": "Protanopia (red-blind)",
     "deuteranopia": "Deuteranopia (green-blind)",
     "tritanopia": "Tritanopia (blue-blind)",
 }
 
+# Private aliases kept for backwards compatibility with existing callers.
+_DEFICIENCIES = DEFICIENCIES
+_DEFICIENCY_LABELS = DEFICIENCY_LABELS
 
-def _heatmap_title(deficiency: str, metric_label: str) -> str:
-    """Return the display title for a dashboard heatmap."""
-    return f"{metric_label} ({deficiency[0].upper()})"
+_DEFICIENCY_INITIALS: dict[str, str] = {
+    "protanopia": "P",
+    "deuteranopia": "D",
+    "tritanopia": "T",
+}
+
+
+def heatmap_title(deficiency: str, metric_label: str) -> str:
+    """Return the display title for a dashboard heatmap.
+
+    The metric label is decorated with one parenthesized deficiency initial,
+    for example ``"ICtCp (P)"`` for protanopia.  If the label already carries
+    that suffix it is returned unchanged so labels are not doubled.
+    """
+    initial = _DEFICIENCY_INITIALS.get(deficiency)
+    if initial is None:
+        initial = deficiency[:1].upper() if deficiency else "?"
+    suffix = f" ({initial})"
+    if metric_label.endswith(suffix):
+        return metric_label
+    return f"{metric_label}{suffix}"
+
+
+_heatmap_title = heatmap_title
 
 
 @dataclass
@@ -62,7 +95,14 @@ class DashboardResult:
 
         Reads ``appearance_delta_name`` from the first error map. Returns
         ``"CIEDE2000"`` if no appearance space was set.
+
+        Raises
+        ------
+        ValueError
+            If ``error_maps`` is empty.
         """
+        if not self.error_maps:
+            raise ValueError("DashboardResult.error_maps is empty; no metric label is available.")
         first = next(iter(self.error_maps.values()))
         return first.appearance_delta_name or "CIEDE2000"
 
@@ -110,9 +150,9 @@ def compute_dashboard(
     error_maps: dict[str, ErrorMap] = {}
     summary: dict[str, dict[str, float]] = {}
 
-    workers = max_workers if max_workers is not None else len(_DEFICIENCIES)
+    workers = max_workers if max_workers is not None else len(DEFICIENCIES)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_simulate_and_map, d) for d in _DEFICIENCIES]
+        futures = [executor.submit(_simulate_and_map, d) for d in DEFICIENCIES]
         for future in futures:
             deficiency, sim, em, stats = future.result()
             simulated[deficiency] = sim
@@ -164,15 +204,19 @@ def format_summary_table(result: DashboardResult) -> str:
     Returns:
         Monospace-aligned plain-text table with one row per deficiency
         (mean ΔE, median ΔE, p95 ΔE, and affected-area percentage).
+        A deficiency missing from ``result.summary`` renders as ``n/a``.
     """
     header = (
         f"{'Deficiency':<16}  {'Mean ΔE':>10}  "
         f"{'Median ΔE':>12}  {'p95 ΔE':>10}  {'Affected %':>12}"
     )
     lines = [header, "-" * 68]
-    for deficiency in _DEFICIENCIES:
-        s = result.summary.get(deficiency, {})
+    for deficiency in DEFICIENCIES:
         label = deficiency.capitalize()[:13]
+        s = result.summary.get(deficiency)
+        if s is None:
+            lines.append(f"{label:<16}  {'n/a':>10}  {'n/a':>12}  {'n/a':>10}  {'n/a':>12}")
+            continue
         lines.append(
             f"{label:<16}  "
             f"{s.get('mean_error', 0):>10.3f}  "
@@ -191,17 +235,18 @@ def generate_dashboard_report(
     """Render the dashboard as a full-resolution Matplotlib PNG.
 
     Layout::
-        Row 0 — [           Original (centred)           ]
-        Row 1 — [Protanopia]   [Deuteranopia]  [Tritanopia]
-        Row 2 — [Metric (P)] [Metric (D)] [Metric (T)]
-        Row 3 — (empty — reserved for summary table and caption)
+        Row 0 - [           Original (centered)           ]
+        Row 1 - [Protanopia]   [Deuteranopia]  [Tritanopia]
+        Row 2 - [Metric (P)] [Metric (D)] [Metric (T)]
+        Row 3 - (empty, reserved for summary table and caption)
 
     A summary table and a short caption explaining how to read the
     metric heatmaps are placed below the grid.
 
     Args:
         result: Result from :func:`compute_dashboard`.
-        output_path: File path for the output PNG.
+        output_path: File path for the output PNG.  Parent directories are
+            created when missing.
         title: Overall figure title.
 
     Returns:
@@ -217,7 +262,7 @@ def generate_dashboard_report(
     axes = fig.subplots(4, 3)
     fig.suptitle(title, x=0.02, y=0.98, fontsize=15, fontfamily="monospace")
 
-    # Row 0: Original — centred in the middle column
+    # Row 0: Original - centered in the middle column
     axes[0, 0].axis("off")
     axes[0, 2].axis("off")
     axes[0, 1].imshow(orig)
@@ -225,26 +270,26 @@ def generate_dashboard_report(
     axes[0, 1].axis("off")
 
     # Row 1: three simulations
-    for col, deficiency in enumerate(_DEFICIENCIES):
+    for col, deficiency in enumerate(DEFICIENCIES):
         sim = np.clip(result.simulated[deficiency], 0, 1)
         axes[1, col].imshow(sim)
-        label = _DEFICIENCY_LABELS.get(deficiency, deficiency.capitalize())
+        label = DEFICIENCY_LABELS.get(deficiency, deficiency.capitalize())
         axes[1, col].set_title(label, fontfamily="monospace", fontsize=10)
         axes[1, col].axis("off")
 
     # Row 2: three metric heatmaps
     metric_label = result.metric_label
-    for col, deficiency in enumerate(_DEFICIENCIES):
+    for col, deficiency in enumerate(DEFICIENCIES):
         em = result.error_maps.get(deficiency)
         if em is not None:
             _show_heatmap(axes[2, col], em.preferred_metric())
-            axes[2, col].set_title(_heatmap_title(deficiency, metric_label), fontsize=11)
+            axes[2, col].set_title(heatmap_title(deficiency, metric_label), fontsize=11)
 
-    # Row 3: empty — reserved for the summary table and caption below
+    # Row 3: empty - reserved for the summary table and caption below
     for col in range(3):
         axes[3, col].axis("off")
 
-    # Summary table — built with explicit column widths so data aligns
+    # Summary table - built with explicit column widths so data aligns
     summary_text = format_summary_table(result)
     fig.text(0.05, 0.1, summary_text, fontfamily="monospace", fontsize=10)
 
@@ -253,21 +298,33 @@ def generate_dashboard_report(
         f"{metric_label} heatmaps show, per pixel, the selected metric value\n"
         "for each simulated deficiency.  Red or bright regions indicate\n"
         "larger values, while dark regions indicate smaller values.  The\n"
-        "hot colormap is normalised so the brightest pixel in each\n"
+        "hot colormap is normalized so the brightest pixel in each\n"
         "heatmap represents the maximum metric value for that deficiency."
     )
     fig.text(0.05, 0.025, caption, fontfamily="monospace", fontsize=10)
 
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=150, bbox_inches="tight")
     return output_path
 
 
-def _show_heatmap(ax, metric: np.ndarray) -> None:
-    """Render a metric heatmap on a Matplotlib axis."""
-    vmax = float(metric.max())
+def _show_heatmap(ax: Axes, metric: np.ndarray) -> None:
+    """Render a metric heatmap on a Matplotlib axis.
+
+    NaN and infinite entries are replaced with zero so a partial NaN map
+    still shows its finite values, and an all-NaN map renders as a flat zero
+    heatmap instead of collapsing.
+    """
+    if metric.size == 0:
+        ax.imshow(np.zeros((1, 1)), cmap="hot", vmin=0, vmax=1)
+        ax.axis("off")
+        return
+    clean = np.nan_to_num(metric, nan=0.0, posinf=0.0, neginf=0.0)
+    vmax = float(np.nanmax(clean))
     if vmax < 1e-6:
-        ax.imshow(np.zeros_like(metric), cmap="hot", vmin=0, vmax=1)
+        ax.imshow(np.zeros_like(clean), cmap="hot", vmin=0, vmax=1)
     else:
-        ax.imshow(metric / vmax, cmap="hot", vmin=0, vmax=1)
+        ax.imshow(clean / vmax, cmap="hot", vmin=0, vmax=1)
     ax.axis("off")

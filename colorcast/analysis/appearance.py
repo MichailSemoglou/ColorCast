@@ -1,7 +1,7 @@
 """Perceptually uniform appearance spaces for color-difference metrics.
 
 This module provides an extensible abstraction over color appearance
-spaces — CIELAB (legacy) and ICtCp (HDR-aware, ITU-R BT.2100) — so
+spaces, CIELAB (legacy) and ICtCp (HDR-aware, ITU-R BT.2100), so
 that error-map and dashboard computations can report ΔE values that
 account for viewing conditions and absolute luminance.
 
@@ -44,7 +44,7 @@ _SRGB_TO_BT2020 = np.array(
 )
 
 # ---------------------------------------------------------------------------
-# BT.2020 RGB → LMS — BT.2100 / ICtCp transform
+# BT.2020 RGB → LMS - BT.2100 / ICtCp transform
 # ---------------------------------------------------------------------------
 
 # Column-major form: M[i,j] = coefficient of RGB channel *j* for LMS channel *i*.
@@ -59,7 +59,7 @@ _BT2020_TO_LMS = np.array(
 )
 
 # ---------------------------------------------------------------------------
-# LMS' → ICtCp — ITU-R BT.2100
+# LMS' → ICtCp - ITU-R BT.2100
 # ---------------------------------------------------------------------------
 
 _LMS_TO_ICTCP = np.array(
@@ -98,6 +98,39 @@ def _pq_eotf_inv(linear: np.ndarray) -> np.ndarray:
     numerator = _PQ_C1 + _PQ_C2 * ym1
     denominator = 1.0 + _PQ_C3 * ym1
     return np.power(numerator / denominator, _PQ_M2)
+
+
+def _validate_rgb_image(rgb: np.ndarray, *, context: str) -> np.ndarray:
+    """Validate a normalized RGB image and return it as float64.
+
+    Args:
+        rgb: RGB image candidate, expected shape (H, W, 3).
+        context: Caller name included in error messages.
+
+    Returns:
+        Float64 array with shape (H, W, 3) and values in [0, 1].
+
+    Raises:
+        ValueError: If the array is not an (H, W, 3) numeric array, contains
+            non-finite values, or has values outside [0, 1].
+    """
+    array = np.asarray(rgb)
+    if array.ndim != 3 or array.shape[-1] != 3:
+        raise ValueError(f"{context}: expected RGB image with shape (H, W, 3), got {array.shape}.")
+    if not np.issubdtype(array.dtype, np.number) or np.iscomplexobj(array):
+        raise ValueError(f"{context}: expected numeric RGB data, got dtype {array.dtype}.")
+    values = array.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(values)):
+        raise ValueError(f"{context}: RGB values must be finite; found NaN or infinity.")
+    if values.size:
+        min_value = float(values.min())
+        max_value = float(values.max())
+        if min_value < 0.0 or max_value > 1.0:
+            raise ValueError(
+                f"{context}: RGB values must lie in [0, 1]; "
+                f"got range [{min_value:.6g}, {max_value:.6g}]."
+            )
+    return values
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +173,7 @@ class AppearanceSpace(ABC):
 
 
 class CIELABSpace(AppearanceSpace):
-    """CIE 1976 L*a*b* (D65) — legacy perceptually uniform space.
+    """CIE 1976 L*a*b* (D65) - legacy perceptually uniform space.
 
     Supports two color-difference metrics:
     - CIE76 ΔE*ab: Euclidean distance in L*a*b* space (fast, less perceptually uniform)
@@ -174,11 +207,30 @@ class CIELABSpace(AppearanceSpace):
         return f"CIELAB ({self.metric})"
 
     def from_rgb(self, rgb: np.ndarray) -> np.ndarray:
+        """Convert a normalized RGB image to CIELAB.
+
+        Args:
+            rgb: RGB image, shape (H, W, 3), values in [0, 1].
+
+        Returns:
+            CIE L*a*b* array, shape (H, W, 3), dtype float32.
+
+        Raises:
+            ValueError: If the input is not an (H, W, 3) numeric array with
+                finite values in [0, 1].
+        """
         from skimage.color import rgb2lab
 
-        return rgb2lab(np.asarray(rgb, dtype=np.float64)).astype(np.float32)
+        validated = _validate_rgb_image(rgb, context="CIELABSpace.from_rgb")
+        return rgb2lab(validated).astype(np.float32)
 
     def delta_E(self, a: np.ndarray, b: np.ndarray) -> AppearanceDelta:
+        """Compute per-pixel color difference between two RGB images in [0, 1].
+
+        Raises:
+            ValueError: If either input is not an (H, W, 3) numeric array
+                with finite values in [0, 1].
+        """
         lab1 = self.from_rgb(a)
         lab2 = self.from_rgb(b)
 
@@ -199,7 +251,7 @@ class CIELABSpace(AppearanceSpace):
 
 
 class ICtCpSpace(AppearanceSpace):
-    """ITU-R BT.2100 ICtCp — HDR-aware perceptually uniform color space.
+    """ITU-R BT.2100 ICtCp - HDR-aware perceptually uniform color space.
 
     This implementation follows ITU-R BT.2100 and BT.2124-0 exactly. The
     color-difference metric is ΔE_ITP as defined in BT.2124-0 (2018):
@@ -209,8 +261,9 @@ class ICtCpSpace(AppearanceSpace):
     The backend accepts normalized ``(H, W, 3)`` image values in ``[0, 1]``.
     By default these are interpreted as nonlinear sRGB and are decoded with
     IEC 61966-2-1 before being mapped to a peak luminance of 100 cd/m².
-    The resulting ``(H, W, 3)`` array has dtype ``float32`` and contains the
-    ICtCp coordinates.
+    Values outside ``[0, 1]`` or non-finite values raise ``ValueError`` rather
+    than being silently clipped or extrapolated.  The resulting ``(H, W, 3)``
+    array has dtype ``float32`` and contains the ICtCp coordinates.
 
     The appearance difference metric is reported as ``AppearanceDelta`` with
     ``values`` shaped ``(H, W)`` and dtype ``float32``.
@@ -247,11 +300,9 @@ class ICtCpSpace(AppearanceSpace):
         self.peak_luminance = float(peak_luminance)
 
     def _rgb_to_ictcp(self, rgb: np.ndarray) -> np.ndarray:
-        if self.transfer_function == "srgb":
-            linear = srgb_to_linear(rgb)
-        else:
-            linear = np.array(rgb, dtype=np.float64, copy=True)
-        linear *= self.peak_luminance  # [0, 1] → absolute cd/m²
+        validated = _validate_rgb_image(rgb, context="ICtCpSpace")
+        linear = srgb_to_linear(validated) if self.transfer_function == "srgb" else validated.copy()
+        linear *= self.peak_luminance  # [0, 1] -> absolute cd/m²
         h, w = linear.shape[:2]
         flat = linear.reshape(-1, 3)
 
@@ -263,6 +314,18 @@ class ICtCpSpace(AppearanceSpace):
         return ictcp.reshape(h, w, 3).astype(np.float32)
 
     def from_rgb(self, rgb: np.ndarray) -> np.ndarray:
+        """Convert a normalized RGB image to ICtCp.
+
+        Args:
+            rgb: RGB image, shape (H, W, 3), values in [0, 1].
+
+        Returns:
+            ICtCp array, shape (H, W, 3), dtype float32.
+
+        Raises:
+            ValueError: If the input is not an (H, W, 3) numeric array with
+                finite values in [0, 1].
+        """
         return self._rgb_to_ictcp(rgb)
 
     @property
@@ -270,6 +333,12 @@ class ICtCpSpace(AppearanceSpace):
         return "ICtCp"
 
     def delta_E(self, a: np.ndarray, b: np.ndarray) -> AppearanceDelta:
+        """Compute per-pixel ΔE_ITP between two RGB images in [0, 1].
+
+        Raises:
+            ValueError: If either input is not an (H, W, 3) numeric array
+                with finite values in [0, 1].
+        """
         ic1 = self._rgb_to_ictcp(a)
         ic2 = self._rgb_to_ictcp(b)
         diff = ic1 - ic2
@@ -313,4 +382,4 @@ def make_appearance_space(name: str) -> AppearanceSpace:
         return CIELABSpace()
     if normalized == "ictcp":
         return ICtCpSpace()
-    raise ValueError(f"unsupported appearance space: {name!r}. " f"Supported: 'cielab', 'ictcp'.")
+    raise ValueError(f"unsupported appearance space: {name!r}. Supported: 'cielab', 'ictcp'.")

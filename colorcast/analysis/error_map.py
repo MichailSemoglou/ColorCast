@@ -6,19 +6,18 @@ the output of :class:`~colorcast.processing.simulation.ColorBlindSimulator`.
 
 Public API
 ----------
-- :class:`ErrorMap` — named tuple that holds signed, absolute, and
+- :class:`ErrorMap` - named tuple that holds signed, absolute, and
   chromaticity-only error arrays, plus cached CIE-Lab* metadata.
-- :func:`get_error_map` — compute the full error analysis between two images.
-- :func:`plot_error_heatmap` — render the error analysis as a Matplotlib figure.
-- :func:`summarize_error_map` — return scalar summary statistics.
+- :func:`get_error_map` - compute the full error analysis between two images.
+- :func:`plot_error_heatmap` - render the error analysis as a Matplotlib figure.
+- :func:`summarize_error_map` - return scalar summary statistics.
 
-The signed RGB difference ``original - simulated`` is the direct input to the
-Daltonization correction step. Chromaticity-only error is measured in the CIE
-Lab* (a*, b*) plane after zeroing L*, so luminance changes do not dominate the
-accessibility analysis.
-
-For the color-vision science behind this module, see the project wiki:
-"Color-Vision Background".
+The signed chromatic (a*, b*) difference ``signed_chroma_ab`` is the direct
+chromatic input to the Daltonization correction step, while
+``chroma_error`` provides its per-pixel spatial weight.  The signed RGB
+difference ``signed`` is retained for diagnostics and summary statistics.
+Chromaticity-only error is measured in the CIE Lab* (a*, b*) plane after
+zeroing L*, so luminance changes do not dominate the accessibility analysis.
 
 References
 ----------
@@ -31,13 +30,16 @@ References
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from skimage import color as skcolor
 
 from colorcast.analysis.appearance import AppearanceSpace
 from colorcast.processing.image_loader import normalize_to_float32
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
 
 # ---------------------------------------------------------------------------
 # Public data class
@@ -50,30 +52,27 @@ class ErrorMap(NamedTuple):
     Attributes
     ----------
     signed : np.ndarray
-        Signed per-pixel RGB difference ``original − simulated``,
-        shape (H, W, 3), dtype float32, range roughly [−1, 1].
-        **This is the direct input to Daltonization.**
-        Pass it to :func:`~colorcast.analysis.daltonization.apply_daltonization`
-        together with the original image, the deficiency type, and an
-        intensity value.
+        Signed per-pixel RGB difference ``original - simulated``,
+        shape (H, W, 3), dtype float32, range roughly [-1, 1].
+        Diagnostic only: Daltonization consumes ``signed_chroma_ab`` and
+        ``chroma_error`` rather than this array.
 
     absolute : np.ndarray
         Absolute magnitude ``|signed|``, shape (H, W, 3), dtype float32,
-        range [0, 1].  Useful for summary statistics and greyscale heatmaps.
+        range [0, 1].  Useful for summary statistics and grayscale heatmaps.
 
     chroma_error : np.ndarray
         Chromaticity-only error, shape (H, W), dtype float32.
         Computed as the CIE-Lab* Euclidean distance in the (a*, b*) plane,
         ignoring luminance (L*).  Range [0, ∞), typically ≤ 100.
-        Higher values indicate stronger colour confusion that Daltonization
-        must correct.  The spatial
-        pattern of ``chroma_error`` tells the corrector *where* and *how
-        much* to shift hues.
+        Higher values indicate stronger color confusion that Daltonization
+        must correct.  The spatial pattern of ``chroma_error`` supplies the
+        per-pixel spatial weight for Daltonization.
 
     signed_chroma_ab : np.ndarray
         Signed (a*, b*) difference in Lab* space, shape (H, W, 2),
-        dtype float32.  Needed if the correction is applied directly in Lab* rather
-        than RGB.
+        dtype float32.  This is the direct chromatic input consumed by
+        :func:`~colorcast.analysis.daltonization.apply_daltonization`.
 
     orig_l_star : np.ndarray
         The L* (lightness) channel of the *original* image in CIE Lab* space,
@@ -166,7 +165,7 @@ def get_error_map(
     when *simulated_img* comes from
     :meth:`~colorcast.processing.simulation.ColorBlindSimulator.transform_color_space`.
 
-    The function is fully vectorized — no Python loops.
+    The function is fully vectorized - no Python loops.
 
     Parameters
     ----------
@@ -212,35 +211,34 @@ def get_error_map(
     >>> from colorcast.analysis.daltonization import apply_daltonization
     >>> corrected = apply_daltonization(original, em, "deuteranopia", intensity=0.8)
     """
-    # -- Input normalisation --------------------------------------------------
+    # -- Input normalization --------------------------------------------------
     orig = normalize_to_float32(np.asarray(original_img))
     sim = normalize_to_float32(np.asarray(simulated_img))
 
     if orig.shape != sim.shape:
         raise ValueError(f"Shape mismatch: original {orig.shape} vs simulated {sim.shape}.")
-    if orig.ndim != 3 or orig.shape[2] != 3:
-        raise ValueError(f"Expected (H, W, 3) images; got shape {orig.shape}.")
 
     # -- 1. Signed difference (RGB) ------------------------------------------
-    # The direction is important: positive → original was stronger in that
-    # channel.  Daltonization will *add* a fraction of this back to the original.
-    signed = orig - sim  # float32, range ≈ [−1, 1]
+    # The direction is important: positive means the original was stronger in
+    # that channel.  This array is diagnostic; Daltonization consumes the Lab
+    # chromatic difference (signed_chroma_ab) and its magnitude (chroma_error).
+    signed = orig - sim  # float32, range roughly [-1, 1]
 
     # -- 2. Absolute magnitude (RGB) -----------------------------------------
     absolute = np.abs(signed)  # unsigned "heat", float32, range [0, 1]
 
-    # -- 3. Luminance Masking — isolate chromaticity error in Lab* -----------
+    # -- 3. Luminance Masking - isolate chromaticity error in Lab* -----------
     # Convert both images to CIE L*a*b* (D65 illuminant, sRGB primaries).
-    #   L*        ∈ [0, 100]  — perceived lightness
-    #   a*        ∈ [−128, 127] — red(+) / green(−) opponent axis
-    #   b*        ∈ [−128, 127] — yellow(+) / blue(−) opponent axis
+    #   L* ∈ [0, 100] - perceived lightness
+    #   a* ∈ [−128, 127] - red(+) / green(−) opponent axis
+    #   b* ∈ [−128, 127] - yellow(+) / blue(−) opponent axis
     #
     # We care only about a* and b* because:
-    #   • L* differences are mostly brightness changes, not colour confusion.
+    #   • L* differences are mostly brightness changes, not color confusion.
     #   • Dichromats' brightness perception is largely intact (especially for
     #     Deuteranopia/Tritanopia).
-    #   • The accessibility problem — colours that *look different* to normal
-    #     observers but *look the same* to a dichromat — lives entirely in the
+    #   • The accessibility problem, colors that *look different* to normal
+    #     observers but *look the same* to a dichromat, lives entirely in the
     #     (a*, b*) chromaticity plane.
     #
     # Note: skimage.color.rgb2lab expects float32/float64 in [0, 1].
@@ -250,21 +248,20 @@ def get_error_map(
     # Signed difference in Lab*: keep all three channels for signed_chroma_ab
     diff_lab = orig_lab - sim_lab  # (H, W, 3)
 
-    # Zero out L* — we explicitly ignore luminance change.
+    # Zero out L* - we explicitly ignore luminance change.
     # What remains in a* and b* is the pure chromatic information lost.
-    a_diff = diff_lab[:, :, 1].astype(np.float32)  # red–green axis loss
-    b_diff = diff_lab[:, :, 2].astype(np.float32)  # blue–yellow axis loss
+    a_diff = diff_lab[:, :, 1].astype(np.float32)  # red-green axis loss
+    b_diff = diff_lab[:, :, 2].astype(np.float32)  # blue-yellow axis loss
 
     signed_chroma_ab = np.stack([a_diff, b_diff], axis=-1)  # (H, W, 2)
 
     # Euclidean distance in (a*, b*) plane = total chromatic confusion magnitude.
-    # This scalar map is the *blueprint* for Daltonization:
-    #   • High values → pixels where the dichromat cannot discriminate colours
+    # This scalar map is the spatial weight for Daltonization:
+    #   • High values → pixels where the dichromat cannot discriminate colors
     #     that a trichromat can; these pixels need the most correction.
     #   • Low values  → pixels where the simulation barely differs; little or
     #     no correction needed.
-    # Daltonization uses this map (or signed_chroma_ab) to decide where and how
-    # strongly to boost colour contrasts.
+    # Daltonization adds a shift from signed_chroma_ab, weighted by this map.
     chroma_error = np.sqrt(a_diff**2 + b_diff**2)  # (H, W) float32
 
     # -- CIEDE2000 chromaticity error -----------------------------------------
@@ -297,7 +294,7 @@ def get_error_map(
 
 
 # ---------------------------------------------------------------------------
-# Visualisation helpers
+# Visualization helpers
 # ---------------------------------------------------------------------------
 
 
@@ -305,16 +302,16 @@ def plot_error_heatmap(
     error_map: ErrorMap,
     original_img: np.ndarray | None = None,
     simulated_img: np.ndarray | None = None,
-    title: str = "Colour-Blindness Error Map",
+    title: str = "Color-Blindness Error Map",
     colormap: str = "magma",
     figsize: tuple[int, int] = (14, 5),
-):
+) -> Figure:
     """Render the error analysis as an annotated Matplotlib figure.
 
     The heatmap uses the *chromaticity* error (Euclidean distance in the (a*, b*)
     plane of Lab* space) to highlight pixels where the simulation diverges in pure
-    colour terms, ignoring brightness.  Areas glowing bright on the 'magma' colormap are
-    where a dichromat's colour discrimination is most impaired — exactly the
+    color terms, ignoring brightness.  Areas glowing bright on the 'magma' colormap are
+    where a dichromat's color discrimination is most impaired - exactly the
     regions that Daltonization must correct most aggressively.
 
     Parameters
@@ -364,8 +361,8 @@ def plot_error_heatmap(
         col += 1
 
     # -- Chromaticity error heatmap -------------------------------------------
-    # chroma_error is the Euclidean (a*, b*) distance: pure colour loss.
-    # Bright pixels = regions of high colour confusion → high priority for
+    # chroma_error is the Euclidean (a*, b*) distance: pure color loss.
+    # Bright pixels = regions of high color confusion → high priority for
     # Daltonization correction.
     im = axes[col].imshow(error_map.chroma_error, cmap=colormap, interpolation="nearest")
     axes[col].set_title("Chromaticity Error\n(|Δa*|² + |Δb*|²)^½", fontsize=11)
@@ -373,7 +370,7 @@ def plot_error_heatmap(
     fig.colorbar(im, ax=axes[col], fraction=0.046, pad=0.04, label="chroma error (a*, b*)")
     col += 1
 
-    # -- Absolute RGB magnitude heatmap (greyscale per-channel) ---------------
+    # -- Absolute RGB magnitude heatmap (grayscale per-channel) ---------------
     # Sum across R, G, B channels to get a single scalar "total RGB loss" map.
     rgb_magnitude = error_map.absolute.sum(axis=2)  # (H, W)
     im2 = axes[col].imshow(rgb_magnitude, cmap=colormap, interpolation="nearest")
@@ -401,8 +398,15 @@ def summarize_error_map(error_map: ErrorMap) -> dict[str, float]:
     dict
         Keys: ``mean_chroma_error``, ``max_chroma_error``,
         ``p95_chroma_error``, ``mean_rgb_error``, ``max_rgb_error``.
+
+    Raises
+    ------
+    ValueError
+        If ``error_map.chroma_error`` is empty.
     """
     ce = error_map.chroma_error
+    if ce.size == 0:
+        raise ValueError("Cannot summarize an empty error map: chroma_error has zero pixels.")
     ab = error_map.absolute.sum(axis=2)
     return {
         "mean_chroma_error": float(ce.mean()),
