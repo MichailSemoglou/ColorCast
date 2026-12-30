@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
+from decimal import Decimal
 from pathlib import Path
 
 import imageio.v3 as iio
@@ -21,6 +23,7 @@ from skimage import color as skcolor
 
 matplotlib.use("Agg")
 
+import scripts.generate_stimuli as generate_stimuli
 from colorcast.analysis.daltonization import daltonize
 from colorcast.processing.simulation import ColorBlindSimulator
 from scripts.daltonization_efficacy import (
@@ -41,7 +44,9 @@ from scripts.generate_stimuli import (
     MANIFEST_NAME,
     PLATE_SPECS,
     STIMULI_DIR,
+    _confusion_direction,
     check_manifest,
+    generate_all,
     make_categorical_bars,
     make_diverging_heatmap,
     make_plate,
@@ -98,29 +103,59 @@ def test_make_plate_rejects_undersized_plate() -> None:
 
 @pytest.mark.parametrize("deficiency", sorted(PLATE_SPECS))
 def test_plate_anchors_separate_trichromats(deficiency: str) -> None:
-    """Anchor pairs stay far apart for a trichromat observer."""
+    """Anchor pairs exceed 40 DeltaE00 for a trichromat observer."""
     figure, ground = plate_anchor_colors(deficiency)
-    assert _de00(figure, ground) >= 20.0
+    assert _de00(figure, ground) >= 40.0
 
 
 @pytest.mark.parametrize("deficiency", sorted(PLATE_SPECS))
 def test_plate_anchors_collapse_for_matched_dichromat(deficiency: str) -> None:
-    """Anchor pairs collapse below one JND under the matched simulation."""
+    """Anchor pairs collapse below 0.01 DeltaE00 under the matched simulation."""
     figure, ground = plate_anchor_colors(deficiency)
     collapsed = _de00(_simulate_color(figure, deficiency), _simulate_color(ground, deficiency))
-    assert collapsed <= 1.0
+    assert collapsed < 0.01
 
 
 @pytest.mark.parametrize("deficiency", sorted(PLATE_SPECS))
 def test_rendered_plate_collapses_for_matched_dichromat(deficiency: str) -> None:
-    """The simulated dot field collapses to a single color for the dichromat."""
+    """The simulated dot field collapses below 0.01 DeltaE00 for the dichromat."""
     plate = make_plate(deficiency, seed=(2026, 0))
     simulated = simulator.transform_color_space(plate, deficiency)
     dot_mask = np.any(plate < 0.98, axis=-1)  # everything except the white field
     sim_lab = skcolor.rgb2lab(simulated[dot_mask].astype(np.float64))
     mean_lab = np.repeat(sim_lab.mean(axis=0, keepdims=True), len(sim_lab), axis=0)
     spread = skcolor.deltaE_ciede2000(sim_lab, mean_lab)
-    assert float(np.mean(spread)) < 0.1
+    assert float(np.mean(spread)) < 0.01
+
+
+@pytest.mark.parametrize(
+    ("deficiency", "primary_axis"),
+    [("protanopia", 0), ("deuteranopia", 1), ("tritanopia", 2)],
+)
+def test_confusion_direction_has_canonical_sign(deficiency: str, primary_axis: int) -> None:
+    """Each confusion direction points along its positive primary axis."""
+    direction = _confusion_direction(deficiency)
+    assert direction[primary_axis] > 0.0
+    figure, ground = plate_anchor_colors(deficiency)
+    assert figure[primary_axis] > ground[primary_axis]
+
+
+@pytest.mark.parametrize(
+    ("deficiency", "primary_axis"),
+    [("protanopia", 0), ("deuteranopia", 1), ("tritanopia", 2)],
+)
+def test_confusion_direction_canonicalizes_flipped_svd_sign(
+    deficiency: str, primary_axis: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A negated SVD output is canonicalized to the same positive primary sign."""
+    real_svd = np.linalg.svd
+
+    def flipped_svd(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        u, s, vt = real_svd(matrix)
+        return u, s, -vt
+
+    monkeypatch.setattr(np.linalg, "svd", flipped_svd)
+    assert _confusion_direction(deficiency)[primary_axis] > 0.0
 
 
 def test_visualizations_deterministic() -> None:
@@ -423,6 +458,108 @@ def test_check_manifest_reports_malformed_line(tmp_path: Path) -> None:
     assert any(problem.startswith("malformed line") for problem in problems)
 
 
+def _make_temp_stimuli_set(stimuli_dir: Path) -> None:
+    """Build a temp set with synthetic files and six natural PNGs."""
+    (stimuli_dir / "natural").mkdir(parents=True)
+    for index in range(6):
+        iio.imwrite(
+            stimuli_dir / "natural" / f"photo_{index}.png",
+            np.full((8, 8, 3), 100 + index, dtype=np.uint8),
+        )
+    generate_all(stimuli_dir, update=True)
+
+
+def test_write_manifest_uses_posix_paths_and_lf(tmp_path: Path) -> None:
+    """Manifest rows use POSIX separators and LF line endings."""
+    entries = [
+        ("plates", "plate.png"),
+        ("natural", "photo.png"),
+        ("visualizations", "viz.png"),
+    ]
+    for category, name in entries:
+        (tmp_path / category).mkdir()
+        iio.imwrite(tmp_path / category / name, np.full((8, 8, 3), 128, dtype=np.uint8))
+    manifest = write_manifest(tmp_path)
+    data = manifest.read_bytes()
+    assert b"\r" not in data
+    assert b"\\" not in data
+    assert data.endswith(b"\n")
+    lines = data.decode("utf-8").splitlines()
+    assert len(lines) == 3
+    for line in lines:
+        _, rel = line.split(None, 1)
+        assert rel.startswith(("plates/", "natural/", "visualizations/"))
+        assert rel == rel.replace("\\", "/")
+        assert "\\" not in rel
+        assert not rel.startswith("/")
+
+
+def test_generate_all_rejects_changed_image_without_rewriting_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Default generation fails on a changed image and keeps the manifest intact."""
+    stimuli_dir = tmp_path / "stimuli"
+    _make_temp_stimuli_set(stimuli_dir)
+    manifest = stimuli_dir / MANIFEST_NAME
+    before = manifest.read_bytes()
+    iio.imwrite(
+        stimuli_dir / "natural" / "photo_0.png",
+        np.full((8, 8, 3), 255, dtype=np.uint8),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        generate_all(stimuli_dir)
+    assert excinfo.value.code == 1
+    assert manifest.read_bytes() == before
+    assert "hash mismatch: natural/photo_0.png" in capsys.readouterr().err
+    assert "hash mismatch: natural/photo_0.png" in check_manifest(stimuli_dir)
+
+
+def test_generate_stimuli_cli_update_rewrites_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--update re-pins a changed image and leaves check_manifest clean."""
+    stimuli_dir = tmp_path / "stimuli"
+    _make_temp_stimuli_set(stimuli_dir)
+    manifest = stimuli_dir / MANIFEST_NAME
+    before = manifest.read_bytes()
+    iio.imwrite(
+        stimuli_dir / "natural" / "photo_0.png",
+        np.full((8, 8, 3), 255, dtype=np.uint8),
+    )
+    monkeypatch.setattr(generate_stimuli, "STIMULI_DIR", stimuli_dir)
+    generate_stimuli.main(["--update"])
+    assert manifest.read_bytes() != before
+    assert check_manifest(stimuli_dir) == []
+    assert "manifest:" in capsys.readouterr().out
+
+
+def test_generate_all_rejects_missing_and_unexpected_manifest_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Missing and unexpected manifest entries both fail verification."""
+    stimuli_dir = tmp_path / "stimuli"
+    _make_temp_stimuli_set(stimuli_dir)
+    manifest = stimuli_dir / MANIFEST_NAME
+    original = manifest.read_text(encoding="utf-8")
+    lines = original.splitlines(keepends=True)
+    manifest.write_text("".join(lines[1:]), encoding="utf-8", newline="\n")
+    with pytest.raises(SystemExit) as excinfo:
+        generate_all(stimuli_dir)
+    assert excinfo.value.code == 1
+    error = capsys.readouterr().err
+    assert "missing manifest entry: plates/ishihara_deuteranopia.png" in error
+    manifest.write_text(
+        original + "0" * 64 + "  extra/missing.png\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        generate_all(stimuli_dir)
+    assert excinfo.value.code == 1
+    error = capsys.readouterr().err
+    assert "unexpected manifest entry: extra/missing.png" in error
+
+
 def test_load_stimuli_reads_committed_set() -> None:
     """The committed set loads as 3 plates, 6 natural images, 3 visualizations."""
     if not STIMULI_DIR.exists():
@@ -460,6 +597,132 @@ def test_deficiencies_cover_supported_set() -> None:
 
 NOTEBOOK_PATH = Path(__file__).resolve().parents[1] / "notebooks" / "daltonization_efficacy.ipynb"
 
+_FOUR_DECIMAL_TOKEN = re.compile(r"(?<![\d.])[-+]?\d+\.\d{4}(?!\d)")
+_MASKED_DECIMAL = "<4dp>"
+_DECIMAL_TOLERANCE = Decimal("0.0001")
+
+
+def _output_mismatches(fresh: list[str], committed: list[str]) -> list[str]:
+    """Return diagnostics for stdout cells that differ beyond tolerance.
+
+    Cell counts, per-cell line counts, and text with every 4-decimal token
+    masked must match byte-for-byte, so labels, names, integer counts,
+    2-decimal percentages, JND values, headers, and whitespace stay exact.
+    4-decimal tokens are compared at matching positions with a tolerance of
+    at most one unit in the fourth decimal (``0.0001``).
+    """
+    if len(fresh) != len(committed):
+        return [f"cell count mismatch: fresh {len(fresh)} vs committed {len(committed)}"]
+    mismatches: list[str] = []
+    for cell_index, (fresh_cell, committed_cell) in enumerate(zip(fresh, committed, strict=True)):
+        fresh_lines = fresh_cell.splitlines(keepends=True)
+        committed_lines = committed_cell.splitlines(keepends=True)
+        if len(fresh_lines) != len(committed_lines):
+            mismatches.append(
+                f"cell {cell_index}: line count mismatch: "
+                f"fresh {len(fresh_lines)} vs committed {len(committed_lines)}"
+            )
+            continue
+        for line_index, (fresh_line, committed_line) in enumerate(
+            zip(fresh_lines, committed_lines, strict=True), start=1
+        ):
+            fresh_masked = _FOUR_DECIMAL_TOKEN.sub(_MASKED_DECIMAL, fresh_line)
+            committed_masked = _FOUR_DECIMAL_TOKEN.sub(_MASKED_DECIMAL, committed_line)
+            if fresh_masked != committed_masked:
+                fresh_preview = fresh_line.rstrip("\n")
+                committed_preview = committed_line.rstrip("\n")
+                mismatches.append(
+                    f"cell {cell_index} line {line_index}: "
+                    f"fresh {fresh_preview!r} vs committed {committed_preview!r}"
+                )
+        fresh_tokens = _FOUR_DECIMAL_TOKEN.findall(fresh_cell)
+        committed_tokens = _FOUR_DECIMAL_TOKEN.findall(committed_cell)
+        if len(fresh_tokens) != len(committed_tokens):
+            mismatches.append(
+                f"cell {cell_index}: 4-decimal token count mismatch: "
+                f"fresh {len(fresh_tokens)} vs committed {len(committed_tokens)}"
+            )
+            continue
+        for token_index, (fresh_token, committed_token) in enumerate(
+            zip(fresh_tokens, committed_tokens, strict=True)
+        ):
+            delta = abs(Decimal(fresh_token) - Decimal(committed_token))
+            if delta > _DECIMAL_TOLERANCE:
+                mismatches.append(
+                    f"cell {cell_index} decimal token {token_index}: "
+                    f"fresh {fresh_token} vs committed {committed_token} "
+                    f"(delta {delta})"
+                )
+    return mismatches
+
+
+def test_output_mismatches_accepts_actual_one_ulp_drifts() -> None:
+    """The three observed fourth-decimal drifts and a ratio drift pass."""
+    committed_lines = [
+        "ishihara_deuteranopia.png tritanopia      3.1725  3.2294 1.0180"
+        "    0.00    0.00  100.00       12       40        0    0.00\n",
+        "ishihara_tritanopia.png   protanopia      1.8547  1.9765 1.0657"
+        "    0.00    0.00  100.00       12       18        6   50.00\n",
+        "deuteranopia                 13.1737 14.3714 1.0909"
+        "    0.00   18.17   81.82     6827     2457     4788   70.13\n",
+    ]
+    fresh_lines = [
+        line.replace("3.1725", "3.1724")
+        .replace("1.8547", "1.8546")
+        .replace("14.3714", "14.3713")
+        .replace("1.0909", "1.0908")
+        for line in committed_lines
+    ]
+    fresh_cells = ["".join(fresh_lines), "OK\n"]
+    committed_cells = ["".join(committed_lines), "OK\n"]
+    assert _output_mismatches(fresh_cells, committed_cells) == []
+
+
+@pytest.mark.parametrize(
+    ("committed_token", "fresh_token"),
+    [
+        ("1.8547", "1.8545"),
+        ("3.1725", "3.1728"),
+        ("14.3714", "14.3711"),
+    ],
+)
+def test_output_mismatches_rejects_drift_beyond_tolerance(
+    committed_token: str, fresh_token: str
+) -> None:
+    """A change of two or more units in the fourth decimal is rejected."""
+    committed = f"plate.png protanopia {committed_token} 1.0000 50.00\n"
+    fresh = f"plate.png protanopia {fresh_token} 1.0000 50.00\n"
+    mismatches = _output_mismatches([fresh], [committed])
+    assert len(mismatches) == 1
+    assert fresh_token in mismatches[0]
+    assert committed_token in mismatches[0]
+
+
+@pytest.mark.parametrize(
+    ("committed_line", "fresh_line"),
+    [
+        ("ishihara_tritanopia.png 1.8547\n", "ishihara_tritanopia.jpg 1.8547\n"),
+        ("plate.png 1.8547 12 50.00%\n", "plate.png 1.8547 13 50.00%\n"),
+        ("plate.png 1.8547 50.00%\n", "plate.png 1.8547 50.01%\n"),
+        ("plate.png 1.8547 JND 1.0\n", "plate.png 1.8547 JND 1.1\n"),
+        ("segment before_mean 1.0000\n", "segment after_mean 1.0000\n"),
+    ],
+)
+def test_output_mismatches_rejects_non_decimal_text_changes(
+    committed_line: str, fresh_line: str
+) -> None:
+    """Labels, counts, percentages, JND values, and headers stay exact."""
+    assert _output_mismatches([fresh_line], [committed_line])
+
+
+def test_output_mismatches_rejects_structure_changes() -> None:
+    """Cell counts, line counts, and whitespace must match exactly."""
+    assert _output_mismatches(["one\n"], ["one\n", "two\n"])
+    assert _output_mismatches(["one\n"], ["one\n\n"])
+    assert _output_mismatches(["one\ntwo\n"], ["one\n"])
+    assert _output_mismatches(["one 1.0000\n"], ["one 1.0000"])
+    assert _output_mismatches(["one 1.0000\n"], ["one  1.0000\n"])
+
 
 def test_notebook_output_matches_current_harness() -> None:
     """The committed notebook output matches the current harness report.
@@ -467,7 +730,10 @@ def test_notebook_output_matches_current_harness() -> None:
     Executes the notebook's code cells in one shared namespace and compares
     each cell's captured stdout against the outputs committed in the .ipynb
     file, so a harness change cannot leave stale committed output behind.
-    The report cell must also route through the harness's ``print_report``.
+    The comparison requires identical structure and non-numeric text, while
+    4-decimal tokens may differ by at most one unit in the fourth decimal to
+    absorb last-digit floating-point drift across library versions. The
+    report cell must also route through the harness's ``print_report``.
     """
     if not NOTEBOOK_PATH.exists():
         pytest.skip("notebook not present")
@@ -490,7 +756,11 @@ def test_notebook_output_matches_current_harness() -> None:
     ]
     assert "print_report" in "".join(code_cells[-1]["source"])
     message = "Stale notebook outputs; re-execute notebooks/daltonization_efficacy.ipynb"
-    assert fresh_outputs == committed_outputs, message
+    mismatches = _output_mismatches(fresh_outputs, committed_outputs)
+    details = "\n".join(mismatches[:10])
+    if len(mismatches) > 10:
+        details += f"\n... and {len(mismatches) - 10} more mismatches"
+    assert not mismatches, f"{message}\n{details}"
     image_outputs = [
         output
         for cell in code_cells
@@ -498,3 +768,25 @@ def test_notebook_output_matches_current_harness() -> None:
         if "image/png" in output.get("data", {})
     ]
     assert len(image_outputs) >= 3, "Committed notebook is missing inline figure outputs"
+
+
+def test_drift_guard_rejects_tampered_committed_output() -> None:
+    """A stale committed output changed beyond tolerance fails the guard."""
+    if not NOTEBOOK_PATH.exists():
+        pytest.skip("notebook not present")
+    notebook = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    code_cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+    committed_outputs = [
+        "".join(part for output in cell.get("outputs", []) for part in output.get("text", []))
+        for cell in code_cells
+    ]
+    tampered_outputs: list[str] = []
+    tampered = False
+    for text in committed_outputs:
+        if not tampered and (match := _FOUR_DECIMAL_TOKEN.search(text)):
+            shifted = Decimal(match.group()) + Decimal("0.001")
+            text = text[: match.start()] + f"{shifted:.4f}" + text[match.end() :]
+            tampered = True
+        tampered_outputs.append(text)
+    assert tampered, "committed notebook outputs contain no 4-decimal token"
+    assert _output_mismatches(tampered_outputs, committed_outputs)

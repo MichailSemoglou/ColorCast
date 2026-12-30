@@ -129,9 +129,12 @@ pip install -e ".[dev]"
 Then regenerate or verify the set:
 
 ```bash
-# Regenerate the synthetic images (the full set is committed, so this step
-# re-verifies the deterministic pipeline):
+# Regenerate the synthetic images and verify SHA256SUMS.txt (the full set is
+# committed, so this step re-verifies the deterministic pipeline):
 python scripts/generate_stimuli.py
+
+# Re-pin SHA256SUMS.txt intentionally after an intended stimulus change:
+python scripts/generate_stimuli.py --update
 
 # Verify all twelve files against SHA256SUMS.txt without regenerating:
 python scripts/generate_stimuli.py --check
@@ -139,8 +142,13 @@ python scripts/generate_stimuli.py --check
 
 All twelve files are committed to the repository: the set validates and
 runs offline from a fresh clone, and regenerating the synthetic images
-rewrites them byte-for-byte from the pinned seed as a pipeline check. A
-hash mismatch aborts with an error rather than shipping unverified stimuli.
+rewrites them byte-for-byte from the pinned seed as a pipeline check. By
+default, generation compares the manifest computed from every file on disk,
+including the six natural images that are not regenerated, with the existing
+`SHA256SUMS.txt`; any mismatch or missing, unexpected, or malformed entry
+prints an error and exits non-zero without rewriting the manifest. Pass
+`--update` only when a stimulus change is intended, so a changed file is
+never pinned silently.
 
 The harness seed is pinned in `scripts/daltonization_efficacy.py`
 (`SEED = 2026_07_31`), and pair sampling derives one sub-seed per stimulus

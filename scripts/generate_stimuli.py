@@ -17,13 +17,18 @@ The set has three categories:
   and a spectral-band elevation map.
 
 Everything is deterministic: the synthetic images are generated from the
-pinned :data:`SEED`, and the natural images are pinned by content hash. Run
-``--check`` to verify the files on disk against ``SHA256SUMS.txt`` without
-regenerating them.
+pinned :data:`SEED`, and the natural images are pinned by content hash. By
+default, generation verifies the manifest built from every PNG on disk,
+including the natural images that are not regenerated, against the existing
+``SHA256SUMS.txt`` and fails non-zero without rewriting the manifest on any
+mismatch or missing, unexpected, or malformed entry. Run ``--update`` to
+re-pin the manifest intentionally, or ``--check`` to verify the files on
+disk against ``SHA256SUMS.txt`` without regenerating them.
 
 Usage::
 
-    python scripts/generate_stimuli.py          # generate synthetics
+    python scripts/generate_stimuli.py          # generate and verify manifest
+    python scripts/generate_stimuli.py --update # generate and re-pin manifest
     python scripts/generate_stimuli.py --check  # verify only
 """
 
@@ -31,7 +36,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 from pathlib import Path
+from typing import NoReturn
 
 import imageio.v3 as iio
 import numpy as np
@@ -55,9 +62,16 @@ PLATE_SPECS: dict[str, str] = {
     "deuteranopia": "8",
     "tritanopia": "3",
 }
+# Primary linear-RGB axis used to canonicalize each deficiency confusion
+# direction; 0 is red, 1 is green, 2 is blue.
+_CONFUSION_PRIMARY_AXIS: dict[str, int] = {
+    "protanopia": 0,
+    "deuteranopia": 1,
+    "tritanopia": 2,
+}
 # Offset along the confusion direction in linear RGB. 0.16 keeps both anchor
 # colors in gamut with headroom for the per-dot Lab jitter while holding the
-# trichromat figure-ground separation above 35 DeltaE00.
+# trichromat figure-ground separation above 40 DeltaE00.
 PLATE_CONFUSION_OFFSET: float = 0.16
 
 VIZ_HEIGHT: int = 384
@@ -90,7 +104,10 @@ def _confusion_direction(deficiency: str) -> np.ndarray:
     :class:`~colorcast.processing.simulation.ColorBlindSimulator` are rank 2:
     their null direction is the axis along which two linear-RGB colors map to
     the same simulated color. For tritanopia both Brettel half-planes share
-    one null direction, so the first plane matrix is sufficient.
+    one null direction, so the first plane matrix is sufficient. The right
+    singular vector has an arbitrary sign, so it is canonicalized until its
+    component on the deficiency primary axis (R for protanopia, G for
+    deuteranopia, B for tritanopia) is positive.
     """
     matrix = {
         "protanopia": ColorBlindSimulator.PROTAN_RGB,
@@ -98,7 +115,10 @@ def _confusion_direction(deficiency: str) -> np.ndarray:
         "tritanopia": ColorBlindSimulator.TRITAN_PLANE1_RGB,
     }[deficiency]
     _, _, vt = np.linalg.svd(matrix.astype(np.float64))
-    return vt[-1]
+    direction = vt[-1]
+    if direction[_CONFUSION_PRIMARY_AXIS[deficiency]] < 0:
+        direction = -direction
+    return direction
 
 
 def plate_anchor_colors(deficiency: str) -> tuple[np.ndarray, np.ndarray]:
@@ -385,14 +405,49 @@ def _iter_stimulus_files(stimuli_dir: Path) -> list[Path]:
     return files
 
 
+def _manifest_entries(stimuli_dir: Path) -> dict[str, str]:
+    """Return SHA-256 hashes for every stimulus PNG keyed by POSIX path."""
+    return {
+        path.relative_to(stimuli_dir).as_posix(): _sha256(path)
+        for path in _iter_stimulus_files(stimuli_dir)
+    }
+
+
+def _render_manifest(entries: dict[str, str]) -> str:
+    """Render manifest entries as LF-terminated ``hash  path`` rows."""
+    return "".join(f"{digest}  {rel}\n" for rel, digest in entries.items())
+
+
+def _parse_manifest(manifest: Path) -> tuple[dict[str, str], list[str]]:
+    """Parse a manifest into a path-to-hash map and a list of problems."""
+    if not manifest.exists():
+        return {}, [f"missing manifest: {manifest}"]
+    entries: dict[str, str] = {}
+    problems: list[str] = []
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            problems.append(f"malformed line: {line.strip()}")
+            continue
+        expected, rel = parts
+        rel = rel.strip()
+        if rel in entries:
+            problems.append(f"duplicate entry: {rel}")
+            continue
+        entries[rel] = expected
+    return entries, problems
+
+
 def write_manifest(stimuli_dir: Path = STIMULI_DIR) -> Path:
     """Write ``SHA256SUMS.txt`` covering every stimulus PNG on disk."""
-    lines = [
-        f"{_sha256(path)}  {path.relative_to(stimuli_dir)}\n"
-        for path in _iter_stimulus_files(stimuli_dir)
-    ]
     manifest = stimuli_dir / MANIFEST_NAME
-    manifest.write_text("".join(lines), encoding="utf-8")
+    manifest.write_text(
+        _render_manifest(_manifest_entries(stimuli_dir)),
+        encoding="utf-8",
+        newline="\n",
+    )
     return manifest
 
 
@@ -406,32 +461,48 @@ def check_manifest(stimuli_dir: Path = STIMULI_DIR) -> list[str]:
     manifest = stimuli_dir / MANIFEST_NAME
     if not manifest.exists():
         return [f"missing manifest: {manifest}"]
-    problems: list[str] = []
-    seen: set[str] = set()
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            problems.append(f"malformed line: {line.strip()}")
-            continue
-        expected, rel = parts
-        rel = rel.strip()
-        seen.add(rel)
+    entries, problems = _parse_manifest(manifest)
+    for rel, expected in entries.items():
         path = stimuli_dir / rel
         if not path.exists():
             problems.append(f"missing file: {rel}")
         elif _sha256(path) != expected:
             problems.append(f"hash mismatch: {rel}")
     for path in _iter_stimulus_files(stimuli_dir):
-        rel = str(path.relative_to(stimuli_dir))
-        if rel not in seen:
+        rel = path.relative_to(stimuli_dir).as_posix()
+        if rel not in entries:
             problems.append(f"not in manifest: {rel}")
     for category, expected_count in EXPECTED_INVENTORY.items():
         found = len(list((stimuli_dir / category).glob("*.png")))
         if found < expected_count:
             problems.append(f"short category: {category} has {found} of {expected_count} files")
     return problems
+
+
+def _manifest_mismatches(existing: dict[str, str], proposed: dict[str, str]) -> list[str]:
+    """Compare existing manifest entries with the proposed entries."""
+    problems: list[str] = []
+    for rel, digest in proposed.items():
+        if rel not in existing:
+            problems.append(f"missing manifest entry: {rel}")
+        elif existing[rel] != digest:
+            problems.append(f"hash mismatch: {rel}")
+    for rel in existing:
+        if rel not in proposed:
+            problems.append(f"unexpected manifest entry: {rel}")
+    return problems
+
+
+def _fail_manifest(manifest: Path, problems: list[str]) -> NoReturn:
+    """Print manifest verification problems and exit without rewriting."""
+    print(
+        f"ERROR: {manifest} verification failed; the manifest was not rewritten",
+        file=sys.stderr,
+    )
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    print("Re-run with --update to re-pin the manifest intentionally.", file=sys.stderr)
+    raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -444,8 +515,35 @@ def _save_png(path: Path, image: np.ndarray) -> None:
     iio.imwrite(path, np.round(image * 255.0).astype(np.uint8))
 
 
-def generate_all(stimuli_dir: Path = STIMULI_DIR) -> list[Path]:
-    """Generate the synthetic stimuli and write the manifest."""
+def generate_all(stimuli_dir: Path = STIMULI_DIR, update: bool = False) -> list[Path]:
+    """Generate the synthetic stimuli and verify or rewrite the manifest.
+
+    With *update* false (the default), the existing manifest is parsed
+    before generation and the manifest built from every PNG on disk after
+    generation, including the natural images that are not regenerated, must
+    match it entry for entry. Any mismatch, missing entry, unexpected entry,
+    or malformed line prints an error and raises ``SystemExit`` without
+    rewriting ``SHA256SUMS.txt``. With *update* true, the manifest is
+    rewritten from the files on disk.
+
+    Args:
+        stimuli_dir: Directory holding the stimulus categories and manifest.
+        update: Rewrite ``SHA256SUMS.txt`` from the files on disk instead of
+            verifying it against the regenerated output.
+
+    Returns:
+        Paths of the synthetic PNG files that were written.
+
+    Raises:
+        SystemExit: If manifest verification fails.
+    """
+    manifest = stimuli_dir / MANIFEST_NAME
+    existing: dict[str, str] = {}
+    if not update:
+        existing, problems = _parse_manifest(manifest)
+        if problems:
+            _fail_manifest(manifest, problems)
+
     written: list[Path] = []
     for index, (deficiency, digit) in enumerate(sorted(PLATE_SPECS.items())):
         plate = make_plate(deficiency, digit=digit, seed=(SEED, index))
@@ -463,32 +561,45 @@ def generate_all(stimuli_dir: Path = STIMULI_DIR) -> list[Path]:
         _save_png(dest, image)
         written.append(dest)
 
-    write_manifest(stimuli_dir)
+    proposed = _manifest_entries(stimuli_dir)
+    if update:
+        manifest.write_text(_render_manifest(proposed), encoding="utf-8", newline="\n")
+    else:
+        problems = _manifest_mismatches(existing, proposed)
+        if problems:
+            _fail_manifest(manifest, problems)
     return written
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
         "--check",
         action="store_true",
         help="verify existing files against SHA256SUMS.txt without regenerating",
     )
-    args = parser.parse_args()
+    group.add_argument(
+        "--update",
+        action="store_true",
+        help="regenerate the synthetic stimuli and rewrite SHA256SUMS.txt",
+    )
+    args = parser.parse_args(argv)
 
+    stimuli_dir = STIMULI_DIR
     if args.check:
-        problems = check_manifest()
+        problems = check_manifest(stimuli_dir)
         if problems:
             for problem in problems:
                 print(f"FAIL {problem}")
             raise SystemExit(1)
-        print(f"OK: {len(_iter_stimulus_files(STIMULI_DIR))} stimulus files verified")
+        print(f"OK: {len(_iter_stimulus_files(stimuli_dir))} stimulus files verified")
         return
 
-    written = generate_all()
+    written = generate_all(stimuli_dir, update=args.update)
     for path in written:
-        print(f"wrote {path.relative_to(STIMULI_DIR)}")
-    print(f"manifest: {STIMULI_DIR / MANIFEST_NAME}")
+        print(f"wrote {path.relative_to(stimuli_dir)}")
+    print(f"manifest: {stimuli_dir / MANIFEST_NAME}")
 
 
 if __name__ == "__main__":
