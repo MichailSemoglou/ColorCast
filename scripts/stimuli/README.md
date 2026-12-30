@@ -51,11 +51,11 @@ all pinned by SHA-256 in `SHA256SUMS.txt`.
   reproducible from `scripts/generate_stimuli.py` with the pinned seed
   (`SEED = 2026_08_10`).
 - The six natural images come from CQ100, a color-quantization benchmark
-  (Celebi & Pérez-Delgado, 2023, 2024). The dataset on Mendeley Data is
-  licensed CC BY 4.0, while the 2023 Journal of Electronic Imaging article
-  is licensed CC BY-SA 4.0. Every photograph is redistributable under the
-  license its author granted on Wikimedia Commons, verified against the
-  Commons file pages on 11 August 2026:
+  [1], [2]. The dataset on Mendeley Data is licensed CC BY 4.0, while the
+  2023 Journal of Electronic Imaging article is licensed CC BY-SA 4.0.
+  Every photograph is redistributable under the license its author granted
+  on Wikimedia Commons, verified against the Commons file pages on
+  11 August 2026:
 
   | File                          | Author               | License                                                         | Source                                                                                                                                                                    |
   | ----------------------------- | -------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -74,13 +74,15 @@ all pinned by SHA-256 in `SHA256SUMS.txt`.
   redistribution of these files. Each file is pinned here by SHA-256.
 
   References:
-  - Celebi, M. E., & Pérez-Delgado, M. L. (2023). “CQ100: A high-quality
-    image dataset for color quantization research.” Journal of Electronic
-    Imaging, 32(3), Article 033019.
-    https://doi.org/10.1117/1.JEI.32.3.033019
-  - Celebi, M. E., & Pérez-Delgado, M. L. (2024). “CQ100: A high-quality
-    image dataset for color quantization research” (Version 4) [Data set].
-    Mendeley Data. https://doi.org/10.17632/vw5ys9hfxw.4
+
+  [1] M. E. Celebi and M.-L. Pérez-Delgado, “CQ100: A high-quality image
+  dataset for color quantization research,” _J. Electron. Imaging_,
+  vol. 32, no. 3, Art. no. 033019, Jun. 2023,
+  doi: 10.1117/1.JEI.32.3.033019.
+
+  [2] M. E. Celebi and M.-L. Pérez-Delgado, “CQ100: A high-quality image
+  dataset for color quantization research. V4,” Mendeley Data,
+  Dec. 2024, doi: 10.17632/vw5ys9hfxw.4.
 
 ## Conversion chain
 
