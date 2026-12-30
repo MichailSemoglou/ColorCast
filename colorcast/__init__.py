@@ -1,9 +1,9 @@
-"""ColorCast — color and style transfer between images.
+"""ColorCast: color and style transfer between images.
 
 Algorithms include histogram matching, mean/standard deviation transfer,
 Lab color space transfer (Reinhard), LUT-based curve adjustments, and
 selective regional transfer (shadows/midtones/highlights). The package
-also provides colour-blindness simulation and Daltonization correction.
+also provides color-blindness simulation and Daltonization correction.
 
 The package supports:
 - RGB, grayscale, and RGBA images (automatically converted to RGB)
@@ -12,10 +12,11 @@ The package supports:
 - Batch processing with parallel execution
 - Configuration management
 
-Version: 2.5.0
 Author: Michail Semoglou
 License: MIT
 """
+
+from typing import Any
 
 from colorcast._version import __version__
 
@@ -45,7 +46,7 @@ _LAZY_IMPORTS: dict[str, str] = {
 }
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     if name in _LAZY_IMPORTS:
         import importlib
 

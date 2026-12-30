@@ -1,6 +1,6 @@
 """Enhanced input validation utilities for ColorCast.
 
-This module provides comprehensive security-focused validation including:
+This module provides security-focused validation including:
 - Path traversal prevention
 - Image file type validation (magic numbers)
 - Numeric parameter validation
@@ -8,6 +8,7 @@ This module provides comprehensive security-focused validation including:
 """
 
 import math
+import numbers
 import os
 
 try:
@@ -34,17 +35,19 @@ ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
 # Constants
 MIN_IMAGE_SIZE = (1, 1)  # Minimum dimensions
-MAX_IMAGE_PIXELS = 50000000  # 50MP default
-MAX_IMAGE_DIMENSION = 8192  # 8K max dimension
+MAX_IMAGE_PIXELS = 50000000  # 50 MP default pixel budget (width * height)
+MAX_IMAGE_DIMENSION = 8192  # Optional 8K side-length cap
 
 
-def validate_image_size(img_array: np.ndarray, max_pixels: int = 50000000) -> None:
+def validate_image_size(img_array: np.ndarray, max_pixels: int = MAX_IMAGE_PIXELS) -> None:
     """
     Validate image size is within reasonable limits.
 
     Args:
         img_array: Image array to validate
-        max_pixels: Maximum allowed pixels (default: 50MP)
+        max_pixels: Maximum allowed pixel count (default: 50 MP), counted as
+            height times width. Channel count is not included, matching
+            :func:`validate_image_array`.
 
     Raises:
         ValidationError: If image is too large
@@ -66,7 +69,7 @@ def validate_file_path(
     """
     Validate file path is safe and has allowed extension.
 
-    Comprehensive security validation including:
+    Security validation including:
     - Path traversal prevention
     - Directory restriction
     - File extension validation
@@ -83,7 +86,7 @@ def validate_file_path(
 
     Raises:
         ValidationError: If path is invalid or unsafe
-        FileNotFoundError: If file doesn't exist (when check_existence=True)
+        FileNotFoundError: If file does not exist (when check_existence=True)
 
     Example:
         >>> path = validate_file_path("image.jpg", allowed_base_dirs=(Path("/safe"),))
@@ -120,14 +123,14 @@ def validate_file_path(
                 continue
         if not is_allowed:
             raise ValidationError(
-                f"Path not within allowed directories: " f"{[str(d) for d in allowed_base_dirs]}"
+                f"Path not within allowed directories: {[str(d) for d in allowed_base_dirs]}"
             )
 
-    # Check file extension
-    if path_obj.suffix.lower() not in allowed_extensions:
+    # Check file extension (case-insensitive on both sides)
+    allowed_lower = tuple(ext.lower() for ext in allowed_extensions)
+    if path_obj.suffix.lower() not in allowed_lower:
         raise ValidationError(
-            f"Invalid file extension '{path_obj.suffix}'. "
-            f"Allowed: {', '.join(allowed_extensions)}"
+            f"Invalid file extension '{path_obj.suffix}'. Allowed: {', '.join(allowed_extensions)}"
         )
 
     # Check file existence and readability
@@ -149,9 +152,9 @@ def _check_extension_matches(
 ) -> None:
     """Raise ValidationError if detected extension does not match path extension.
 
-    Common aliases (``.jpg`` ↔ ``.jpeg``, ``.tif`` ↔ ``.tiff``) are treated as
-    equivalent.  A detected_ext of ``""`` means the format was not recognised;
-    the call site decides whether that is an error.
+    Common aliases (``.jpg`` and ``.jpeg``, ``.tif`` and ``.tiff``) are treated
+    as equivalent. A detected_ext of ``""`` means the format was not
+    recognized; the call site decides whether that is an error.
     """
     if not detected_ext:
         return
@@ -202,7 +205,7 @@ def validate_image_file(
 
     Raises:
         ValidationError: If file is not a valid image
-        FileNotFoundError: If file doesn't exist
+        FileNotFoundError: If file does not exist
 
     Example:
         >>> validate_image_file("image.jpg")
@@ -231,14 +234,18 @@ def validate_image_file(
             with _PILImage.open(path_obj) as img:  # type: ignore[union-attr]
                 fmt = img.format
                 img.verify()
-        except ValidationError:
-            raise
         except Exception as e:
             raise ValidationError(f"File is not a valid image: {e}") from e
 
         path_ext = path_obj.suffix.lower()
-        expected_ext = _PIL_FORMAT_TO_EXT.get(fmt or "", "")
-        _check_extension_matches(expected_ext, path_ext, fmt or "unknown")
+        fmt_name = (fmt or "").upper()
+        expected_ext = _PIL_FORMAT_TO_EXT.get(fmt_name)
+        if expected_ext is None:
+            raise ValidationError(
+                f"Unsupported image type: {fmt or 'unknown'}. "
+                "Supported types: JPEG, PNG, BMP, TIFF, GIF, WebP"
+            )
+        _check_extension_matches(expected_ext, path_ext, fmt_name or "unknown")
         return
 
     try:
@@ -287,17 +294,18 @@ def validate_float_parameter(
         ValidationError: If value is invalid
 
     Example:
-        >>> alpha = validate_float_parameter(0.5, "alpha", 0.0, 1.0)
-        >>> validate_float_parameter(float('nan'), "alpha", 0.0, 1.0)
-        >>> ValidationError: alpha cannot be NaN
+        ``validate_float_parameter(0.5, "alpha", 0.0, 1.0)`` returns
+        ``0.5``. Passing ``float("nan")`` raises ``ValidationError``
+        unless ``allow_nan`` is set.
 
     Security:
         - Prevents NaN/Infinity injection
         - Validates numeric type
         - Enforces range constraints
     """
-    # Check type
-    if not isinstance(value, (int, float)):
+    # Check type. numbers.Real admits numpy floating and integer scalars;
+    # bool is rejected even though bool subclasses int.
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValidationError(f"{param_name} must be a number, got {type(value).__name__}")
 
     # Check for NaN
@@ -323,9 +331,9 @@ def validate_image_array(
     img_array: np.ndarray,
     min_pixels: int = 1,
     max_pixels: int = MAX_IMAGE_PIXELS,
-    max_dimension: int = MAX_IMAGE_DIMENSION,
+    max_dimension: int | None = None,
     required_channels: int | None = 3,
-    dtype_range: tuple[float, float] = (0.0, 1.0),
+    dtype_range: tuple[float, float] | None = (0.0, 1.0),
 ) -> np.ndarray:
     """
     Validate image array meets requirements.
@@ -334,11 +342,17 @@ def validate_image_array(
 
     Args:
         img_array: Image array to validate
-        min_pixels: Minimum number of pixels
-        max_pixels: Maximum number of pixels
-        max_dimension: Maximum dimension (width or height)
+        min_pixels: Minimum number of pixels, counted as height times width
+        max_pixels: Maximum number of pixels, counted as height times width
+            (channel count is not included)
+        max_dimension: Optional maximum side length in pixels. ``None``
+            (default) applies no side-length limit, so ``max_pixels`` is the
+            primary limit. Explicit values above 8192 are honored.
         required_channels: Required number of channels (None for any)
-        dtype_range: Expected value range (min, max)
+        dtype_range: Expected value range (min, max) for floating-point
+            arrays. Integer arrays are bounded by their dtype, so the default
+            ``(0.0, 1.0)`` does not reject valid uint8 images. Pass ``None``
+            to skip the range check.
 
     Returns:
         Validated image array (unchanged if valid)
@@ -377,22 +391,18 @@ def validate_image_array(
             f"Image too small: {height}x{width} (minimum: {MIN_IMAGE_SIZE[0]}x{MIN_IMAGE_SIZE[1]})"
         )
 
-    if height > max_dimension or width > max_dimension:
+    if max_dimension is not None and (height > max_dimension or width > max_dimension):
         raise ValidationError(
-            f"Image dimension too large: {height}x{width} " f"(maximum dimension: {max_dimension})"
+            f"Image dimension too large: {height}x{width} (maximum dimension: {max_dimension})"
         )
 
     # Check pixel count
     total_pixels = height * width
     if total_pixels < min_pixels:
-        raise ValidationError(
-            f"Image too small: {total_pixels:,} pixels " f"(minimum: {min_pixels:,})"
-        )
+        raise ValidationError(f"Image too small: {total_pixels:,} pixels (minimum: {min_pixels:,})")
 
     if total_pixels > max_pixels:
-        raise ValidationError(
-            f"Image too large: {total_pixels:,} pixels " f"(maximum: {max_pixels:,})"
-        )
+        raise ValidationError(f"Image too large: {total_pixels:,} pixels (maximum: {max_pixels:,})")
 
     # Check for invalid values (NaN, Inf)
     if np.any(np.isnan(img_array)):
@@ -401,8 +411,9 @@ def validate_image_array(
     if np.any(np.isinf(img_array)):
         raise ValidationError("Image contains infinite values")
 
-    # Check value range
-    if dtype_range:
+    # Check value range. The default range targets normalized floating-point
+    # images; integer arrays are bounded by their dtype instead.
+    if dtype_range is not None and not np.issubdtype(img_array.dtype, np.integer):
         min_val, max_val = dtype_range
         if np.any(img_array < min_val) or np.any(img_array > max_val):
             # Find actual min/max for error message

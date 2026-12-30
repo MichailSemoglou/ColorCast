@@ -11,7 +11,7 @@ Please include:
 
 - A clear description of the vulnerability
 - Steps to reproduce the issue
-- Affected versions (e.g. 2.4.2, or a range)
+- Affected versions (e.g. 3.0.0, or a range)
 - Any suggested mitigations
 
 You will receive an acknowledgement within 5 business days. The issue
@@ -24,5 +24,5 @@ series are not supported.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.5.x   | :white_check_mark: |
-| < 2.5   | :x:                |
+| 3.0.x   | :white_check_mark: |
+| < 3.0   | :x:                |

@@ -6,7 +6,10 @@ results, including side-by-side comparisons, histograms, and difference maps.
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.axes import Axes
 from matplotlib.gridspec import GridSpec
+
+from colorcast.processing.image_loader import normalize_to_float32
 
 
 def visualize_transfer_result(
@@ -16,18 +19,24 @@ def visualize_transfer_result(
     method_name: str,
     show_histograms: bool = True,
     show_difference: bool = False,
-    figsize: tuple | None = None,
+    figsize: tuple[int, int] | None = None,
 ) -> plt.Figure:
     """
-    Create comprehensive visualization of transfer result.
+    Create visualization of transfer result.
 
     Shows source, reference, and result images side by side,
     plus optional histograms for each color channel and difference maps.
 
+    All image inputs are normalized once on entry with
+    :func:`~colorcast.processing.image_loader.normalize_to_float32`, so
+    unsigned integer inputs are rescaled to [0, 1] before display,
+    difference, and histogram computations.
+
     Args:
-        source: Source image (H, W, 3) in range [0, 1]
-        reference: Reference image (H, W, 3) in range [0, 1]
-        result: Transferred image (H, W, 3) in range [0, 1]
+        source: Source image (H, W, 3); unsigned integer dtypes are
+            rescaled to [0, 1], floats are clipped to [0, 1]
+        reference: Reference image (H, W, 3), same handling as ``source``
+        result: Transferred image (H, W, 3), same handling as ``source``
         method_name: Name of transfer method
         show_histograms: Whether to show color histograms
         show_difference: Whether to show difference from reference
@@ -36,6 +45,10 @@ def visualize_transfer_result(
     Returns:
         Matplotlib Figure object
 
+    Raises:
+        TypeError: If an image has a signed integer dtype.
+        ValueError: If an image does not have shape (H, W, 3).
+
     Example:
         >>> fig = visualize_transfer_result(
         ...     source, style, result, "Histogram Matching"
@@ -43,6 +56,10 @@ def visualize_transfer_result(
         >>> fig.savefig("comparison.png", dpi=150, bbox_inches='tight')
         >>> plt.close(fig)
     """
+    source = normalize_to_float32(np.asarray(source))
+    reference = normalize_to_float32(np.asarray(reference))
+    result = normalize_to_float32(np.asarray(result))
+
     if figsize is None:
         if show_histograms:
             figsize = (18, 14) if show_difference else (18, 12)
@@ -62,11 +79,16 @@ def visualize_transfer_result(
         gs = None
 
     # Helper to get subplot
-    def subplot(row, col, rowspan=1, colspan=1):
+    def subplot(row: int, col: int, rowspan: int = 1, colspan: int = 1) -> Axes:
         if gs is not None:
             return fig.add_subplot(gs[row : row + rowspan, col : col + colspan])
-        else:
-            return axes[row, col]
+        ax = axes[row, col]
+        # Hide the spanned cells so they do not render as empty framed axes.
+        for r in range(row, row + rowspan):
+            for c in range(col, col + colspan):
+                if (r, c) != (row, col):
+                    axes[r, c].set_visible(False)
+        return ax
 
     # Images (top row)
     ax_source = subplot(0, 0)
@@ -122,23 +144,34 @@ def visualize_method_comparison(
     reference: np.ndarray,
     show_difference: bool = True,
     show_histograms: bool = False,
-    figsize: tuple | None = None,
+    figsize: tuple[int, int] | None = None,
 ) -> plt.Figure:
     """
     Visualize comparison of multiple transfer methods.
 
     Displays results from multiple methods side by side for easy comparison,
-    with optional difference maps from reference.
+    with optional difference maps from reference.  All image inputs are
+    normalized once on entry with
+    :func:`~colorcast.processing.image_loader.normalize_to_float32`, so
+    unsigned integer inputs are rescaled to [0, 1] before display,
+    difference, and histogram computations.
 
     Args:
-        images: Dict of {method_name: result_image}
-        reference: Reference image (H, W, 3) in range [0, 1]
+        images: Dict of {method_name: result_image}; each image is
+            (H, W, 3) with unsigned integer dtypes rescaled to [0, 1] and
+            floats clipped to [0, 1]
+        reference: Reference image (H, W, 3), same handling as the images
         show_difference: Whether to show difference from reference
         show_histograms: Whether to show histograms (not recommended for many methods)
         figsize: Optional figure size
 
     Returns:
         Matplotlib Figure object
+
+    Raises:
+        TypeError: If an image has a signed integer dtype.
+        ValueError: If ``images`` is empty or an image does not have
+            shape (H, W, 3).
 
     Example:
         >>> results = {
@@ -150,7 +183,15 @@ def visualize_method_comparison(
         >>> fig.savefig("method_comparison.png", dpi=150, bbox_inches='tight')
         >>> plt.close(fig)
     """
-    n_methods = len(images)
+    if not images:
+        raise ValueError("images must contain at least one method result; got an empty dict.")
+
+    reference = normalize_to_float32(np.asarray(reference))
+    normalized_images = {
+        name: normalize_to_float32(np.asarray(img)) for name, img in images.items()
+    }
+
+    n_methods = len(normalized_images)
 
     n_image_rows = 2 if show_difference else 1
     n_rows = n_image_rows + (3 if show_histograms else 0)
@@ -172,7 +213,7 @@ def visualize_method_comparison(
         axes[1, 0].axis("off")
 
     # Display each method
-    for i, (name, img) in enumerate(images.items(), start=1):
+    for i, (name, img) in enumerate(normalized_images.items(), start=1):
         # Top row: results
         axes[0, i].imshow(img)
         axes[0, i].set_title(name, fontsize=11, fontweight="bold")
@@ -199,7 +240,7 @@ def visualize_method_comparison(
             axes[row, 0].set_ylabel("Count", fontsize=8)
             axes[row, 0].grid(True, alpha=0.3)
 
-            for i, (name, img) in enumerate(images.items(), start=1):
+            for i, (name, img) in enumerate(normalized_images.items(), start=1):
                 hist, bins = np.histogram(img[:, :, ch_idx], bins=50, range=(0, 1))
                 axes[row, i].plot(bins[:-1], hist, color=ch_color, alpha=0.7, linewidth=1.5)
                 axes[row, i].set_title(f"{name} {ch_name}", fontsize=9)
@@ -215,26 +256,34 @@ def visualize_method_comparison(
 def visualize_color_channels(
     image: np.ndarray,
     title: str = "Color Channel Visualization",
-    figsize: tuple = (16, 4),
+    figsize: tuple[int, int] = (16, 4),
 ) -> plt.Figure:
     """
     Visualize individual RGB channels of an image.
 
     Useful for understanding how color transfer affects each channel separately.
+    The image input is normalized once on entry with
+    :func:`~colorcast.processing.image_loader.normalize_to_float32`.
 
     Args:
-        image: Image (H, W, 3) in range [0, 1]
+        image: Image (H, W, 3); unsigned integer dtypes are rescaled to
+            [0, 1], floats are clipped to [0, 1]
         title: Figure title
         figsize: Figure size (width, height)
 
     Returns:
         Matplotlib Figure object
 
+    Raises:
+        TypeError: If the image has a signed integer dtype.
+        ValueError: If the image does not have shape (H, W, 3).
+
     Example:
         >>> fig = visualize_color_channels(result, "After Transfer")
         >>> fig.savefig("channels.png", dpi=150)
         >>> plt.close(fig)
     """
+    image = normalize_to_float32(np.asarray(image))
     fig, axes = plt.subplots(1, 4, figsize=figsize)
 
     # Full RGB
@@ -259,14 +308,17 @@ def create_side_by_side_comparison(
     image2: np.ndarray,
     label1: str = "Before",
     label2: str = "After",
-    figsize: tuple = (12, 5),
+    figsize: tuple[int, int] = (12, 5),
 ) -> plt.Figure:
     """
-    Create simple side-by-side comparison of two images.
+    Create simple side-by-side comparison of two images.  Both inputs are
+    normalized once on entry with
+    :func:`~colorcast.processing.image_loader.normalize_to_float32`.
 
     Args:
-        image1: First image (H, W, 3) in range [0, 1]
-        image2: Second image (H, W, 3) in range [0, 1]
+        image1: First image (H, W, 3); unsigned integer dtypes are
+            rescaled to [0, 1], floats are clipped to [0, 1]
+        image2: Second image (H, W, 3), same handling as ``image1``
         label1: Label for first image
         label2: Label for second image
         figsize: Figure size
@@ -274,11 +326,17 @@ def create_side_by_side_comparison(
     Returns:
         Matplotlib Figure object
 
+    Raises:
+        TypeError: If an image has a signed integer dtype.
+        ValueError: If an image does not have shape (H, W, 3).
+
     Example:
         >>> fig = create_side_by_side_comparison(source, result)
         >>> fig.savefig("before_after.png", dpi=150)
         >>> plt.close(fig)
     """
+    image1 = normalize_to_float32(np.asarray(image1))
+    image2 = normalize_to_float32(np.asarray(image2))
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize)
 
     ax1.imshow(image1)

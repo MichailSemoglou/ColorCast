@@ -36,10 +36,27 @@ class TestApplyCurve:
         assert result.shape == values.shape
         assert result.dtype == values.dtype
 
-    def test_contrast_increases_dark_values(self):
-        values = np.array([0.1, 0.1, 0.1])
+    def test_contrast_midpoint_is_fixed(self):
+        result = apply_curve(np.array([0.5]), "contrast")
+        assert result[0] == pytest.approx(0.5, abs=1e-10)
+
+    def test_contrast_known_answers(self):
+        values = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
         result = apply_curve(values, "contrast")
-        assert np.all(result > 0.1)
+        expected = np.array([0.0, 0.125, 0.5, 0.875, 1.0])
+        np.testing.assert_allclose(result, expected, atol=1e-12)
+
+    def test_contrast_darkens_shadows_and_brightens_highlights(self):
+        values = np.array([0.3, 0.7])
+        result = apply_curve(values, "contrast")
+        assert result[0] < 0.3
+        assert result[1] > 0.7
+
+    def test_contrast_clips_negative_and_overrange_inputs(self):
+        values = np.array([-0.5, -0.1, 1.1, 1.5])
+        result = apply_curve(values, "contrast")
+        np.testing.assert_allclose(result, [0.0, 0.0, 1.0, 1.0], atol=1e-12)
+        assert np.all(np.isfinite(result))
 
     def test_contrast_changes_midtones(self):
         values = np.array([0.4, 0.4, 0.4])

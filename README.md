@@ -6,7 +6,9 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.18550038.svg)](https://doi.org/10.5281/zenodo.18550038)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/colorcast?period=total&units=INTERNATIONAL_SYSTEM&left_color=GREY&right_color=BLUE&left_text=downloads)](https://pepy.tech/projects/colorcast)
 
-**ColorCast** is a Python toolkit for color and style transfer between images. It provides histogram matching, mean/std transfer, LUT-based curves (linear, S-curve, contrast), and selective regional color transfer across shadows, midtones, and highlights. Color-vision-deficiency simulation covers deuteranopia, protanopia, and tritanopia; the Daltonization pipeline re-encodes the chromatic information these deficiencies would otherwise hide, shifting it into a channel the affected observer can still perceive.
+**ColorCast** is a Python toolkit for color vision deficiency simulation, daltonization, and accessibility analysis of images. It also provides nine color and style transfer methods: histogram matching, mean/std transfer, LUT-based curves (linear, S-curve, contrast), and selective regional color transfer across shadows, midtones, and highlights. Color vision deficiency simulation covers deuteranopia, protanopia, and tritanopia, and the Daltonization pipeline re-encodes chromatic information these deficiencies would otherwise hide into channels that affected observers can still perceive.
+
+v3.0.0 · released December 2026 · MIT
 
 ## Features
 
@@ -16,9 +18,9 @@
 - **Intensity Control** - Smooth slider (0-100%) to blend between original and styled images
 - **Selective Regional Transfer** - Target shadows, midtones, or highlights specifically
 - **Modular Package** - Use as Python API or run GUI/CLI
-- **Performance Optimized** - LRU caching and batch processing support
-- **Tested** – 75% test coverage with 378 passing tests
-- **Documented** – API documentation and examples
+- **Caching and Batch Processing** - LRU cache for repeated operations and parallel batch processing
+- **Tested** – pytest suite covering transfer, analysis, CLI, and GUI behavior
+- **Documented** – Sphinx documentation source in `docs/` and usage examples
 - **Perceptually Uniform ΔE Metrics** – CIELAB (defaults to CIEDE2000) and ICtCp (HDR, BT.2100) appearance spaces for ranking CVD deficiency severity
 - **Plugin Architecture** – Add custom transfer methods through plugins
 - **Minimal Dark Theme** – Dark interface with a neutral canvas, bordered cards, and white action buttons
@@ -30,7 +32,7 @@
 3. **Lab Color Transfer (Reinhard)** - Industry-standard perceptually uniform color transfer in L*a*b\* space
 4. **LUT + Linear Curve** - Histogram matching with linear tone mapping
 5. **LUT + S-Curve** - Adds smooth contrast enhancement to histogram matching
-6. **LUT + Contrast** - Increases overall contrast with power curve
+6. **LUT + Contrast** - Linear contrast stretch around the 0.5 midpoint with clipping
 7. **Selective: Shadows** - Transfers colors only in dark regions (luminance < 0.3)
 8. **Selective: Midtones** - Transfers colors only in mid-tones (0.3 to 0.7)
 9. **Selective: Highlights** - Transfers colors only in bright regions (luminance > 0.7)
@@ -67,10 +69,20 @@ Install ColorCast using pip:
 pip install colorcast
 ```
 
-For GPU support (requires CUDA):
+Install optional extras for analysis visualizations, the GUI, or GPU support:
 
 ```bash
-pip install colorcast[gpu]
+# Matplotlib plots, comparison figures, and dashboard reports
+pip install "colorcast[analysis]"
+
+# PyQt5 desktop GUI
+pip install "colorcast[gui]"
+
+# GPU support (requires CUDA 12)
+pip install "colorcast[gpu]"
+
+# Sphinx documentation toolchain
+pip install "colorcast[docs]"
 ```
 
 ### From Source
@@ -84,29 +96,53 @@ cd ColorCast
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
-# Install the package
+# Install the core package and CLI
 pip install -e .
 
-# For development with all dependencies
+# Add Matplotlib for plots and dashboard reports
+pip install -e ".[analysis]"
+
+# Add PyQt5 for the desktop GUI
+pip install -e ".[gui]"
+
+# For development and tests (includes GUI, analysis, and test dependencies)
 pip install -e ".[dev]"
 
-# For GPU support (requires CUDA)
+# For documentation builds
+pip install -e ".[docs]"
+
+# For GPU support (requires CUDA 12)
 pip install -e ".[gpu]"
 ```
 
 ### Requirements
 
+Core requirements (installed with `pip install colorcast`):
+
 - Python 3.10+
 - NumPy >= 1.20.0
-- scikit-image >= 0.19.0
-- PyQt5 >= 5.15.0 (for GUI)
-- scipy >= 1.7.0
+- scikit-image >= 0.20.0
+- SciPy >= 1.7.0
+
+Optional extras:
+
+- `analysis`: Matplotlib >= 3.5.0 for plots, heatmaps, comparison figures, and dashboard reports
+- `gui`: PyQt5 >= 5.15.0 for the desktop GUI; PyQt5 is optional and not required for core library or CLI use
+- `gpu`: `cupy-cuda12x` for CUDA 12 GPU support
+- `docs`: Sphinx and theme dependencies for building the documentation
+- `dev`: pytest, pytest-cov, pytest-qt, pytest-benchmark, Hypothesis, imageio, Pillow, Matplotlib, PyQt5, black, isort, mypy, and ruff for development and tests
 
 See `pyproject.toml` for complete dependency specifications.
 
 ## Usage
 
 ### 1. GUI Application
+
+The GUI requires the `gui` extra:
+
+```bash
+pip install "colorcast[gui]"
+```
 
 Run the graphical interface:
 
@@ -138,10 +174,11 @@ Basic color transfer:
 colorcast transfer content.jpg style.jpg -o output.jpg
 ```
 
-With method and intensity:
+With method, intensity, and alpha strength:
 
 ```bash
 colorcast transfer content.jpg style.jpg -o output.jpg -m meanstd -i 0.7
+colorcast transfer content.jpg style.jpg -o output.jpg -m lab_reinhard -i 0.7 --alpha 0.8
 ```
 
 Simulate a color-vision deficiency (no style image needed):
@@ -168,7 +205,7 @@ Get package information:
 colorcast info --version
 ```
 
-Generate a CVD accessibility dashboard report:
+Generate a CVD accessibility dashboard report (requires the `analysis` extra):
 
 ```bash
 colorcast dashboard image.jpg -o report.png --appearance ictcp
@@ -176,10 +213,40 @@ colorcast dashboard image.jpg -o report.png --appearance ictcp
 
 **CLI Options:**
 
-- `-m, --method`: Transfer method (histogram, meanstd, lab_reinhard, lut_linear, lut_scurve, lut_contrast, selective_shadows, selective_midtones, selective_highlights, simulate_protanopia, simulate_deuteranopia, simulate_tritanopia, daltonize_protanopia, daltonize_deuteranopia, daltonize_tritanopia)
-- `-i, --intensity`: Blend intensity 0.0-1.0
-- `-w, --workers`: Number of parallel workers (default: 4)
-- `-p, --pattern`: File pattern to match (default: \*.jpg)
+Global option:
+
+- `--verbose`: Show tracebacks on errors. Also accepted by the `transfer`, `batch`, and `dashboard` subcommands.
+
+`transfer content [style]` options:
+
+- `-o, --output`: Output image path (required)
+- `-m, --method`: Transfer method ID (default: `histogram`). Available methods: histogram, meanstd, lab_reinhard, lut_linear, lut_scurve, lut_contrast, selective_shadows, selective_midtones, selective_highlights, simulate_protanopia, simulate_deuteranopia, simulate_tritanopia, daltonize_protanopia, daltonize_deuteranopia, daltonize_tritanopia
+- `-i, --intensity`: Blend intensity from 0.0 to 1.0 (default: `1.0`)
+- `--alpha`: Alpha strength from 0.0 to 1.0 for methods that declare an `alpha` parameter (default: `1.0`)
+- `--shadow-threshold`: Shadow threshold from 0.0 to 1.0 for selective methods (default: `0.3`)
+- `--highlight-threshold`: Highlight threshold from 0.0 to 1.0 for selective methods (default: `0.7`)
+- `--verbose`: Show tracebacks on errors
+
+The `style` image is optional for `simulate_*` and `daltonize_*` methods.
+
+`batch content_dir [style]` options:
+
+- `-o, --output`: Output directory (required)
+- `-m, --method`: Transfer method ID (default: `histogram`)
+- `-w, --workers`: Number of parallel workers, at least 1 (default: `4`)
+- `-p, --pattern`: File pattern to match (default: common image formats for all supported extensions)
+- `--verbose`: Show tracebacks on errors
+
+`dashboard image` options:
+
+- `-o, --output`: Output path for the dashboard report (default: `dashboard_report.png`)
+- `--appearance`: Appearance space for ΔE ranking, either `cielab` or `ictcp` (default: `cielab`)
+- `--verbose`: Show tracebacks on errors
+
+Other commands:
+
+- `colorcast list-methods`: List registered transfer methods
+- `colorcast info [--version]`: Show package information or only the version
 
 ### 3. Python API
 
@@ -249,6 +316,8 @@ result = method.transfer(content, style)
 
 #### Using Appearance Spaces for Perceptually Uniform Metrics
 
+Analysis visualizations and dashboard reports require the `analysis` extra (`pip install "colorcast[analysis]"`); the appearance-space computation below runs with a core install.
+
 ```python
 from colorcast.analysis import make_appearance_space, get_error_map
 from colorcast.processing.simulation import ColorBlindSimulator
@@ -283,12 +352,11 @@ processor = BatchProcessor(
     max_workers=4,
 )
 
-# Process directory
+# Process directory (omit pattern to process all supported image formats)
 results = processor.process_directory(
     content_dir="./content_images",
     style_image="style.jpg",
     output_dir="./output",
-    pattern="*.jpg",
 )
 
 # Check for failed files
@@ -325,7 +393,7 @@ print(f"Cache hits: {stats['hits']}, misses: {stats['misses']}")
 - **LUT Curves**: Experiment with different curves for varied contrast effects
   - Linear: Standard transfer
   - S-Curve: Enhanced midtones
-  - Contrast: Punchier overall look
+  - Contrast: Linear contrast stretch around the 0.5 midpoint with clipping
 - **Selective Transfer**: Target specific tonal ranges for precise control
   - Shadows: Affect only dark areas
   - Midtones: Affect only mid-tones (most natural for skin tones)
@@ -346,27 +414,50 @@ print(f"Cache hits: {stats['hits']}, misses: {stats['misses']}")
 
 ## Testing
 
+Install the development extra first. It includes pytest, Hypothesis, Matplotlib, PyQt5, and the lint and type-check tools:
+
+```bash
+pip install -e ".[dev]"
+```
+
 Run the test suite:
 
 ```bash
-# Run all tests
+# Run the test suite (configured to report coverage and skip slow and benchmark markers)
 pytest
 
-# Run with coverage
-pytest --cov=colorcast --cov-report=html
+# Run with coverage reports
+pytest --cov=colorcast --cov-report=html --cov-report=term
 
-# Run specific test file
+# Run a specific test file
 pytest tests/test_transfer_methods.py
 
 # Run with verbose output
 pytest -v
+
+# Run GUI tests on a headless Linux machine
+QT_QPA_PLATFORM=offscreen pytest tests/test_gui.py
 ```
 
-**Test Coverage:** 75% (378 passing, 1 skipped)
+The test suite includes unit, integration, property-based, and GUI tests. Property-based tests use Hypothesis, which is included in the `dev` extra.
 
-- Core transfer methods: 100% coverage
-- Full test suite including integration, performance, and property-based tests
-- Property-based tests require the optional `hypothesis` dependency
+## Reproducible Daltonization Efficacy Workflow
+
+The standardized stimulus set and efficacy harness are in `scripts/stimuli/`, `scripts/generate_stimuli.py`, and `scripts/daltonization_efficacy.py`. The workflow requires the development extra:
+
+```bash
+pip install -e ".[dev]"
+
+# Verify the committed stimulus set against SHA256SUMS.txt
+python scripts/generate_stimuli.py --check
+
+# Run the daltonization efficacy harness
+python scripts/daltonization_efficacy.py
+```
+
+`python scripts/generate_stimuli.py` regenerates the synthetic stimuli deterministically from the pinned seed and, by default, verifies every file on disk against `SHA256SUMS.txt`, failing without rewriting the manifest on any mismatch or missing, unexpected, or malformed entry; pass `--update` to re-pin the manifest after an intended stimulus change. Open [notebooks/daltonization_efficacy.ipynb](notebooks/daltonization_efficacy.ipynb) to reproduce the headline efficacy table. Stimulus provenance, licensing, and regeneration details are in [scripts/stimuli/README.md](scripts/stimuli/README.md).
+
+The notebook evaluates the fixed-gain Daltonization implementation shipped in v3.0.0, which uses fixed Lab shifts rather than per-image optimization. Its figures report what that implementation achieves on this stimulus set, including its limits, and serve as a baseline for future correction methods.
 
 ## Technical Details
 
@@ -406,24 +497,23 @@ result_lab = ((source_lab - μ_source) × (σ_ref / σ_source)) + μ_ref
 
 - **Linear**: Standard histogram matching
 - **S-Curve**: `0.5 + 0.5 × sin(π(x - 0.5))` - smooth midtone enhancement
-- **Contrast**: `x^0.8` - power curve for increased punch
+- **Contrast**: Linear contrast stretch around the 0.5 midpoint with clipping to `[0, 1]`
 
 **5. Selective Color Transfer**
 
 A smoothstep mask feathered over a ±0.05 luminance band blends the
 matched result into the source only within the targeted tonal range
-(shadows, midtones, or highlights), producing a seamless transition
+(shadows, midtones, or highlights), producing a smooth transition
 without hard edges.
 
 - Region-based masking using luminance
 - Precise tonal range targeting
 
-### Performance Features
+### Processing Features
 
-- **LRU Cache**: 10-20x speedup for repeated operations
+- **LRU Cache**: Reuses cached results for repeated content, style, method, and parameter combinations
 - **Batch Processing**: Parallel processing with ThreadPoolExecutor
-- **Memory Efficient**: Processes images in-place where possible
-- **Debounced Updates**: 50ms delay prevents UI blocking
+- **Debounced Updates**: 50 ms slider debounce in the GUI
 - **Automatic Format Conversion**: Grayscale → RGB, RGBA → RGB (alpha composited onto a white background)
 
 ## Use Cases
@@ -453,13 +543,13 @@ pip install -e ".[dev]"
 # Run tests
 pytest
 
-# Run linting
-black colorcast/ tests/
-isort colorcast/ tests/
-ruff check colorcast/ tests/
+# Check formatting and lint
+black --check --diff colorcast tests scripts
+isort --check-only --diff colorcast tests scripts
+ruff check colorcast tests scripts
 
 # Run type checking
-mypy colorcast/
+mypy colorcast
 ```
 
 ## Citing ColorCast
@@ -472,12 +562,12 @@ If you use ColorCast in academic work, please cite it as:
   title     = {ColorCast: Color Transfer Toolkit for Python},
   doi       = {10.5281/zenodo.18550038},
   url       = {https://github.com/MichailSemoglou/ColorCast},
-  version   = {2.6.0},
+  version   = {3.0.0},
   year      = {2026},
 }
 ```
 
-A `CITATION.cff` file is included in the repository for GitHub's citation
+A `CITATION.cff` file is included in the repository for GitHub’s citation
 tooling.
 
 ## License
@@ -494,7 +584,7 @@ Released under the [MIT License](LICENSE).
 
 - Built with [scikit-image](https://scikit-image.org/) for image processing
 - GUI powered by [PyQt5](https://www.riverbankcomputing.com/software/pyqt/)
-- Performance optimized with [NumPy](https://numpy.org/)
+- Numerical array operations with [NumPy](https://numpy.org/)
 
 ## Support
 

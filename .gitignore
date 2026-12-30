@@ -48,6 +48,7 @@ coverage.xml
 .ruff_cache/
 .mypy_cache/
 .benchmarks/
+.ipynb_checkpoints/
 
 # Virtual environments
 .env
@@ -65,10 +66,6 @@ venv.bak/
 *.swo
 *~
 
-# macOS
-.DS_Store
-**/.DS_Store
-
 # Windows
 Thumbs.db
 ehthumbs.db
@@ -81,23 +78,9 @@ Desktop.ini
 # SoftwareX manuscript (local draft, not for version control)
 softwareX/
 
-# Kimi Code CLI local instructions
-.kimi/instructions.md
-
-# Local agent instructions (local development only)
-.github/instructions.md
-
-# Project agent instructions (local development only)
-/AGENTS.md
-
 # Local roadmap
 /ROADMAP.md
 
-# Commit plan (local development only)
-/COMMIT_PLAN.md
-
-# Kilo local configuration
-/kilo.json
 # Image files (test output, not committed)
 *.png
 *.jpg
@@ -112,6 +95,19 @@ softwareX/
 !/imgs/
 !/imgs/**
 
+# macOS
+.DS_Store
+**/.DS_Store
+
 # GUI assets are tracked
 !/colorcast/assets/
 !/colorcast/assets/**
+
+# The stimulus set is tracked (scripts/stimuli/README.md): generated
+# synthetics and CC-licensed photographs alike
+!/scripts/stimuli/plates/
+!/scripts/stimuli/plates/**
+!/scripts/stimuli/natural/
+!/scripts/stimuli/natural/**
+!/scripts/stimuli/visualizations/
+!/scripts/stimuli/visualizations/**

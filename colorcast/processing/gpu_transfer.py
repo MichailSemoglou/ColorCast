@@ -14,10 +14,11 @@ will be used.
 import numpy as np
 
 from colorcast.processing.transfer_methods import (
-    _EPSILON,
-    _LAB_AB_BOUNDS,
-    _LAB_L_BOUNDS,
-    _meanstd_transfer,
+    EPSILON,
+    LAB_AB_BOUNDS,
+    LAB_L_BOUNDS,
+    ZERO_STD_TOLERANCE,
+    meanstd_transfer,
     validate_and_resize_images,
 )
 
@@ -80,36 +81,34 @@ def gpu_mean_std_transfer(source: np.ndarray, reference: np.ndarray) -> np.ndarr
     source, reference = validate_and_resize_images(source, reference)
 
     if not is_gpu_available():
-        result = _meanstd_transfer(source, reference)
+        result = meanstd_transfer(source, reference)
         return np.clip(result, 0, 1).astype(source.dtype)
 
-    # Convert to GPU arrays (images are already float32 in [0, 1])
-    source_gpu = cp.asarray(source, dtype=cp.float32)
-    reference_gpu = cp.asarray(reference, dtype=cp.float32)
+    # Convert to GPU arrays and compute statistics in float64 so the GPU
+    # path matches the CPU path's precision and zero-variance behavior.
+    source_gpu = cp.asarray(source, dtype=cp.float64)
+    reference_gpu = cp.asarray(reference, dtype=cp.float64)
 
-    # Compute mean and std transfer per channel on GPU
     result_gpu = cp.empty_like(source_gpu)
     for i in range(3):
         source_channel = source_gpu[:, :, i]
         reference_channel = reference_gpu[:, :, i]
 
-        # Compute statistics on GPU
         source_mean = cp.mean(source_channel)
         source_std = cp.std(source_channel)
         ref_mean = cp.mean(reference_channel)
         ref_std = cp.std(reference_channel)
 
-        # Apply transfer
-        result_gpu[:, :, i] = (
-            (source_channel - source_mean) * (ref_std / (source_std + _EPSILON))
-        ) + ref_mean
+        if source_std.item() <= ZERO_STD_TOLERANCE * max(1.0, abs(source_mean.item())):
+            result_gpu[:, :, i] = ref_mean
+        else:
+            result_gpu[:, :, i] = (
+                (source_channel - source_mean) * (ref_std / (source_std + EPSILON))
+            ) + ref_mean
 
-    # Clip to [0, 1]
+    # Clip to [0, 1] on the GPU, then copy back to the host
     result_gpu = cp.clip(result_gpu, 0, 1)
-    result = cp.asnumpy(result_gpu)
-    result = np.clip(result, 0, 1).astype(source.dtype)
-
-    return result
+    return cp.asnumpy(result_gpu).astype(source.dtype)
 
 
 def gpu_lab_transfer(
@@ -132,8 +131,13 @@ def gpu_lab_transfer(
 
     Returns:
         Transferred image array (H, W, 3) in range [0, 1]
+
+    Raises:
+        ValueError: If ``alpha`` is NaN
     """
     source, reference = validate_and_resize_images(source, reference)
+    if np.isnan(alpha):
+        raise ValueError("alpha must not be NaN")
     alpha = float(np.clip(alpha, 0.0, 1.0))
 
     from skimage import color
@@ -142,26 +146,31 @@ def gpu_lab_transfer(
     reference_lab = color.rgb2lab(reference)
 
     if is_gpu_available():
-        source_gpu = cp.asarray(source_lab, dtype=cp.float32)
-        reference_gpu = cp.asarray(reference_lab, dtype=cp.float32)
+        source_gpu = cp.asarray(source_lab, dtype=cp.float64)
+        reference_gpu = cp.asarray(reference_lab, dtype=cp.float64)
         result_gpu = cp.empty_like(source_gpu)
         for i in range(3):
             s_ch = source_gpu[:, :, i]
             r_ch = reference_gpu[:, :, i]
-            result_gpu[:, :, i] = (
-                (s_ch - cp.mean(s_ch)) * (cp.std(r_ch) / (cp.std(s_ch) + _EPSILON))
-            ) + cp.mean(r_ch)
-        result_gpu[:, :, 0] = cp.clip(result_gpu[:, :, 0], *_LAB_L_BOUNDS)
-        result_gpu[:, :, 1] = cp.clip(result_gpu[:, :, 1], *_LAB_AB_BOUNDS)
-        result_gpu[:, :, 2] = cp.clip(result_gpu[:, :, 2], *_LAB_AB_BOUNDS)
+            s_mean = cp.mean(s_ch)
+            s_std = cp.std(s_ch)
+            r_mean = cp.mean(r_ch)
+            r_std = cp.std(r_ch)
+            if s_std.item() <= ZERO_STD_TOLERANCE * max(1.0, abs(s_mean.item())):
+                result_gpu[:, :, i] = r_mean
+            else:
+                result_gpu[:, :, i] = ((s_ch - s_mean) * (r_std / (s_std + EPSILON))) + r_mean
+        result_gpu[:, :, 0] = cp.clip(result_gpu[:, :, 0], *LAB_L_BOUNDS)
+        result_gpu[:, :, 1] = cp.clip(result_gpu[:, :, 1], *LAB_AB_BOUNDS)
+        result_gpu[:, :, 2] = cp.clip(result_gpu[:, :, 2], *LAB_AB_BOUNDS)
         if alpha < 1.0:
             result_gpu = source_gpu * (1.0 - alpha) + result_gpu * alpha
         result_lab = cp.asnumpy(result_gpu)
     else:
-        result_lab = _meanstd_transfer(source_lab, reference_lab)
-        result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], *_LAB_L_BOUNDS)
-        result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], *_LAB_AB_BOUNDS)
-        result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], *_LAB_AB_BOUNDS)
+        result_lab = meanstd_transfer(source_lab, reference_lab)
+        result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], *LAB_L_BOUNDS)
+        result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], *LAB_AB_BOUNDS)
+        result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], *LAB_AB_BOUNDS)
         if alpha < 1.0:
             result_lab = source_lab * (1.0 - alpha) + result_lab * alpha
 

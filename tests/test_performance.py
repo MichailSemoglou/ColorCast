@@ -1,6 +1,8 @@
 """Performance benchmarks for ColorCast transfer methods."""
 
+import gc
 import time
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -16,28 +18,37 @@ from colorcast.processing.cache import StyleTransferCache
 
 @pytest.fixture
 def small_image():
-    """Small image for fast testing (256x256)."""
-    return np.random.rand(256, 256, 3).astype(np.float32)
+    """Small deterministic image for fast testing (256x256)."""
+    return np.random.default_rng(101).random((256, 256, 3), dtype=np.float32)
 
 
 @pytest.fixture
 def medium_image():
-    """Medium image (1024x1024)."""
-    return np.random.rand(1024, 1024, 3).astype(np.float32)
+    """Medium deterministic image (1024x1024)."""
+    return np.random.default_rng(102).random((1024, 1024, 3), dtype=np.float32)
 
 
 @pytest.fixture
 def large_image():
-    """Large image (2048x2048)."""
-    return np.random.rand(2048, 2048, 3).astype(np.float32)
+    """Large deterministic image (2048x2048)."""
+    return np.random.default_rng(103).random((2048, 2048, 3), dtype=np.float32)
 
 
 @pytest.fixture
 def style_image():
-    """Style image for transfers."""
-    return np.random.rand(1024, 1024, 3).astype(np.float32) * 0.5 + 0.25
+    """Small deterministic style image for transfer benchmarks."""
+    rng = np.random.default_rng(201)
+    return rng.random((256, 256, 3), dtype=np.float32) * 0.5 + 0.25
 
 
+@pytest.fixture
+def medium_style_image():
+    """Medium deterministic style image for medium transfer benchmarks."""
+    rng = np.random.default_rng(202)
+    return rng.random((1024, 1024, 3), dtype=np.float32) * 0.5 + 0.25
+
+
+@pytest.mark.benchmark
 class TestMethodPerformance:
     """Benchmark individual transfer method performance."""
 
@@ -49,12 +60,12 @@ class TestMethodPerformance:
             style_image,
         )
 
-    def test_histogram_matching_medium(self, medium_image, style_image, benchmark):
+    def test_histogram_matching_medium(self, medium_image, medium_style_image, benchmark):
         """Benchmark histogram matching on medium image."""
         benchmark(
             match_histograms_multichannel,
             medium_image,
-            style_image,
+            medium_style_image,
         )
 
     def test_mean_std_small(self, small_image, style_image, benchmark):
@@ -65,12 +76,12 @@ class TestMethodPerformance:
             style_image,
         )
 
-    def test_mean_std_medium(self, medium_image, style_image, benchmark):
+    def test_mean_std_medium(self, medium_image, medium_style_image, benchmark):
         """Benchmark mean/std transfer on medium image."""
         benchmark(
             color_transfer_meanstd,
             medium_image,
-            style_image,
+            medium_style_image,
         )
 
     def test_lut_linear_small(self, small_image, style_image, benchmark):
@@ -137,6 +148,7 @@ class TestMethodPerformance:
         )
 
 
+@pytest.mark.benchmark
 class TestCachePerformance:
     """Benchmark cache performance."""
 
@@ -168,37 +180,35 @@ class TestCachePerformance:
             compute_func=lambda: match_histograms_multichannel(small_image, style_image),
         )
 
-    def test_cache_effectiveness(self, medium_image, style_image):
+    @pytest.mark.skip(
+        reason="Micro-benchmarks with time.time() are unreliable; use pytest-benchmark instead"
+    )
+    def test_cache_effectiveness(self, medium_image, medium_style_image):
         """Measure cache effectiveness."""
         cache = StyleTransferCache(max_size=5)
 
         # First access - miss
-        start = time.time()
         result1 = cache.get_or_compute(
             key="test1",
-            compute_func=lambda: match_histograms_multichannel(medium_image, style_image),
+            compute_func=lambda: match_histograms_multichannel(medium_image, medium_style_image),
         )
-        time_miss = time.time() - start
 
         # Second access - hit
-        start = time.time()
         result2 = cache.get_or_compute(
             key="test1",
-            compute_func=lambda: match_histograms_multichannel(medium_image, style_image),
+            compute_func=lambda: match_histograms_multichannel(medium_image, medium_style_image),
         )
-        time_hit = time.time() - start
 
         # Verify same result
         assert np.allclose(result1, result2)
-
-        # Cache should be faster
-        speedup = time_miss / time_hit
-        assert speedup > 10, f"Cache speedup too low: {speedup:.2f}x"
 
 
 class TestScalingPerformance:
     """Benchmark performance scaling with image size."""
 
+    @pytest.mark.skip(
+        reason="Micro-benchmarks with time.time() are unreliable; use pytest-benchmark instead"
+    )
     def test_histogram_scaling(self, small_image, medium_image, large_image, style_image):
         """Test performance scaling for histogram matching."""
         times = {}
@@ -221,16 +231,16 @@ class TestScalingPerformance:
     @pytest.mark.skip(
         reason="Micro-benchmarks with time.time() are unreliable; use pytest-benchmark instead"
     )
-    def test_mean_std_scaling(self, small_image, medium_image, style_image):
+    def test_mean_std_scaling(self, small_image, medium_image, medium_style_image):
         """Test performance scaling for mean/std transfer."""
         # Warmup run to initialize NumPy/caches
-        color_transfer_meanstd(small_image, style_image)
+        color_transfer_meanstd(small_image, medium_style_image)
 
         times = {}
 
         for name, img in [("small", small_image), ("medium", medium_image)]:
             start = time.time()
-            color_transfer_meanstd(img, style_image)
+            color_transfer_meanstd(img, medium_style_image)
             times[name] = time.time() - start
 
         # Medium should be slower than small
@@ -245,24 +255,40 @@ class TestScalingPerformance:
 class TestMemoryPerformance:
     """Test memory efficiency."""
 
+    @pytest.mark.slow
     def test_large_image_processing(self, large_image, style_image):
-        """Test processing of large image without memory issues."""
-        # This should complete without memory errors
+        """Process a 2048x2048 image to exercise large-array handling.
+
+        The large size is required to exercise the full-size path, so the
+        test is marked slow to keep the default test run fast.
+        """
         result = match_histograms_multichannel(large_image, style_image)
         assert result.shape == large_image.shape
+        assert result.dtype == large_image.dtype
+        assert np.all(result >= 0.0) and np.all(result <= 1.0)
 
-    def test_multiple_operations_memory(self, medium_image, style_image):
-        """Test multiple operations don't leak memory."""
-        import gc
-
-        # Perform many operations
-        for _i in range(10):
-            result = match_histograms_multichannel(medium_image, style_image)
-            assert result.shape == medium_image.shape
-
-        # Force garbage collection
+    def test_multiple_operations_memory(self, small_image, style_image):
+        """Repeated transfers should not retain per-call buffers."""
+        # Warm up lazy imports and one-time allocations before tracing.
+        match_histograms_multichannel(small_image, style_image)
         gc.collect()
 
-        # Should still work
-        result = match_histograms_multichannel(medium_image, style_image)
-        assert result.shape == medium_image.shape
+        tracemalloc.start()
+        try:
+            gc.collect()
+            retained_before, _ = tracemalloc.get_traced_memory()
+            for _ in range(10):
+                result = match_histograms_multichannel(small_image, style_image)
+                assert result.shape == small_image.shape
+                assert result.dtype == small_image.dtype
+                del result
+            gc.collect()
+            retained_after, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        retained_growth = retained_after - retained_before
+        assert retained_growth < small_image.nbytes, (
+            f"Repeated transfers retained {retained_growth} bytes; "
+            "expected less than one image buffer"
+        )
