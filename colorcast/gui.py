@@ -31,15 +31,16 @@ from PyQt5.QtWidgets import (
 from colorcast import blend_images, registry, save_image
 from colorcast.analysis.appearance import make_appearance_space
 from colorcast.analysis.dashboard import (
-    _DEFICIENCIES,
-    _DEFICIENCY_LABELS,
+    DEFICIENCIES,
+    DEFICIENCY_LABELS,
     DashboardResult,
-    _heatmap_title,
     compute_dashboard,
     format_summary_table,
     generate_dashboard_report,
+    heatmap_title,
 )
 from colorcast.processing.image_loader import ImageMeta, load_image_with_meta
+from colorcast.processing.registry import DALTONIZATION_SLIDER_LABEL
 from colorcast.utils.config import ColorCastConfig
 from colorcast.utils.exceptions import ImageProcessingError
 from colorcast.utils.validators_enhanced import ALLOWED_IMAGE_EXTENSIONS
@@ -50,6 +51,71 @@ logger = logging.getLogger(__name__)
 def _sanitize_filename(name: str) -> str:
     """Turn an appearance-space label into a safe filename fragment."""
     return name.lower().replace(" ", "_").replace("(", "").replace(")", "")
+
+
+_SAVE_FILTER_GROUPS: dict[str, tuple[str, str]] = {
+    "png": ("PNG Files (*.png)", ".png"),
+    "jpg": ("JPEG Files (*.jpg *.jpeg)", ".jpg"),
+    "jpeg": ("JPEG Files (*.jpg *.jpeg)", ".jpeg"),
+    "tif": ("TIFF Files (*.tif *.tiff)", ".tif"),
+    "tiff": ("TIFF Files (*.tif *.tiff)", ".tiff"),
+    "bmp": ("BMP Files (*.bmp)", ".bmp"),
+}
+_SAVE_FILTER_ORDER: tuple[str, ...] = (
+    "PNG Files (*.png)",
+    "JPEG Files (*.jpg *.jpeg)",
+    "TIFF Files (*.tif *.tiff)",
+    "BMP Files (*.bmp)",
+)
+
+
+def _normalize_output_format(output_format: str) -> str:
+    """Return a supported save format name without the leading dot."""
+    fmt = str(output_format).strip().lower().lstrip(".")
+    return fmt if fmt in _SAVE_FILTER_GROUPS else "png"
+
+
+def _save_dialog_options(output_format: str) -> tuple[str, str]:
+    """Return the default filename and filter string for the save dialog."""
+    fmt = _normalize_output_format(output_format)
+    label, extension = _SAVE_FILTER_GROUPS[fmt]
+    groups = [label, *(group for group in _SAVE_FILTER_ORDER if group != label)]
+    groups.append("All Files (*.*)")
+    return f"Untitled{extension}", ";;".join(groups)
+
+
+def _ensure_save_extension(path: str, selected_filter: str, output_format: str) -> str:
+    """Append an extension when the chosen save path has none."""
+    if Path(path).suffix:
+        return path
+    for extension in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
+        if f"*{extension}" in selected_filter:
+            return f"{path}{extension}"
+    return f"{path}.{_normalize_output_format(output_format)}"
+
+
+def _load_config(path: str | Path | None = None) -> ColorCastConfig:
+    """Load configuration from disk, falling back to defaults on failure."""
+    config_path = Path(path) if path is not None else ColorCastConfig.get_config_path()
+    try:
+        return ColorCastConfig.load(config_path)
+    except FileNotFoundError:
+        logger.info("No configuration file at %s; using defaults", config_path)
+        return ColorCastConfig()
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning(
+            "Ignoring invalid configuration at %s (%s); using defaults",
+            config_path,
+            e,
+        )
+        return ColorCastConfig()
+
+
+def _slider_label_for(method_id: str, method_label: str) -> str:
+    """Return the intensity slider label for the selected method."""
+    if method_id.startswith("daltonize"):
+        return DALTONIZATION_SLIDER_LABEL
+    return method_label
 
 
 # Single source of truth for the application theme. Deep neutral canvas,
@@ -244,7 +310,7 @@ QToolTip {
 }
 """
 
-_APP_STYLESHEET = _STYLESHEET_TEMPLATE.replace("@CHEVRON_DOWN@", f'url("{_CHEVRON_PATH}")')
+_APP_STYLESHEET = _STYLESHEET_TEMPLATE.replace("@CHEVRON_DOWN@", _CHEVRON_PATH)
 
 
 def _caption_label(text: str, *, align_right: bool = False) -> QLabel:
@@ -333,15 +399,19 @@ def _array_to_pixmap(
     if normalize_heatmap:
         vmax = float(array.max())
         array = array / vmax if vmax > 1e-6 else np.zeros_like(array)
-    else:
-        array = np.clip(array, 0, 1)
-    img = (array * 255).astype(np.uint8)
+    array = np.clip(array, 0.0, 1.0)
+    img = np.round(array * 255).astype(np.uint8)
     img = np.ascontiguousarray(img)
     h, w = img.shape[:2]
     if img.ndim == 2 or img.shape[2] == 1:
-        qt_image = QImage(img.tobytes(), w, h, w, QImage.Format_Grayscale8)
+        buffer = img.tobytes()
+        qt_image = QImage(buffer, w, h, w, QImage.Format_Grayscale8)
     else:
-        qt_image = QImage(img.tobytes(), w, h, img.shape[2] * w, QImage.Format_RGB888)
+        buffer = img.tobytes()
+        qt_image = QImage(buffer, w, h, img.shape[2] * w, QImage.Format_RGB888)
+    # QImage does not take ownership of the Python bytes buffer.  Copy the
+    # pixel data into QImage-owned storage before the buffer goes out of scope.
+    qt_image = qt_image.copy()
     return QPixmap.fromImage(qt_image).scaled(
         cell_size, cell_size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
     )
@@ -387,21 +457,30 @@ def _run_in_thread(
 class StyleTransferApp(QWidget):
     """Main application window for ColorCast style transfer."""
 
-    def __init__(self, config: ColorCastConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ColorCastConfig | None = None,
+        *,
+        config_path: str | Path | None = None,
+    ) -> None:
         """Initialize the ColorCast application.
 
         Args:
             config: Optional configuration.  When omitted, defaults are
                 taken from ``ColorCastConfig()``.
+            config_path: Optional file path used when saving configuration
+                on close.  When omitted, ``ColorCastConfig.save()`` resolves
+                the platform default path.
         """
         super().__init__()
-        cfg = config or ColorCastConfig()
+        cfg = config if config is not None else ColorCastConfig()
+        self._config: ColorCastConfig = cfg
+        self._config_path: Path | None = Path(config_path) if config_path is not None else None
         self._window_width: int = cfg.window_width
         self._window_height: int = cfg.window_height
         self._preview_size: int = cfg.preview_size
-        self._intensity: float = cfg.default_intensity
+        self._intensity: float = min(max(float(cfg.default_intensity), 0.0), 1.0)
         self._slider_debounce_ms: int = cfg.slider_debounce_ms
-        self._current_request_id: int = 0
 
         self.content_image: np.ndarray | None = None
         self.style_image: np.ndarray | None = None
@@ -485,7 +564,18 @@ class StyleTransferApp(QWidget):
         _combo_model.appendRow(_entry("Daltonize (T)", "daltonize_tritanopia"))
 
         self.method_combo.setModel(_combo_model)
-        self.method_combo.setCurrentIndex(1)  # start on "Histogram Match"
+        # Start on the configured default method so the combo stays in sync
+        # with self.transfer_method under a custom ColorCastConfig; fall back
+        # to "Histogram Match" (row 1) when the configured id is unknown.
+        default_row = self.method_combo.findData(self.transfer_method)
+        if default_row < 0:
+            logger.warning(
+                "Unknown default transfer method %r; falling back to 'histogram'",
+                self.transfer_method,
+            )
+            default_row = 1
+        self.method_combo.setCurrentIndex(default_row)
+        self.transfer_method = self.method_combo.itemData(default_row)
         self.method_combo.setMinimumWidth(230)
         self.method_combo.currentIndexChanged.connect(self.on_method_changed)
 
@@ -496,6 +586,11 @@ class StyleTransferApp(QWidget):
         self.save_button: QPushButton = QPushButton("Save Result", self)
         self.dashboard_button: QPushButton = QPushButton("Dashboard", self)
         self.compare_button: QPushButton = QPushButton("Compare Methods", self)
+
+        # Match the Load Style button's initial state to the default method.
+        self.load_style_button.setEnabled(
+            registry.get_method(self.transfer_method).requires_reference
+        )
 
         for button in [
             self.load_content_button,
@@ -548,7 +643,15 @@ class StyleTransferApp(QWidget):
         )
 
         # Intensity: heading and readout on one row, slider full width below.
-        self.intensity_heading_label: QLabel = QLabel("Style Intensity:", self)
+        # The heading matches the initially selected method; on_method_changed
+        # is not connected yet when the combo index is set above.
+        self.intensity_heading_label: QLabel = QLabel(
+            _slider_label_for(
+                self.transfer_method,
+                registry.get_method(self.transfer_method).slider_label,
+            ),
+            self,
+        )
         self.intensity_heading_label.setProperty("caption", True)
         intensity_row = QHBoxLayout()
         intensity_row.addWidget(self.intensity_heading_label)
@@ -602,22 +705,25 @@ class StyleTransferApp(QWidget):
             preview_label: Label widget to display the loaded image.
         """
         try:
-            img, meta = load_image_with_meta(path)
+            img, meta = load_image_with_meta(path, max_dimension=self._config.max_image_dimension)
             self.update_timer.stop()
             self.styled_image = None
             self.result_image = None
             self.result_label.clear()
             self.result_label.setText("No image loaded")
+            parent_dir = str(Path(path).resolve().parent)
             if image_type == "content":
                 self.content_image = img
+                self._config.last_content_dir = parent_dir
             else:
                 self.style_image = img
+                self._config.last_style_dir = parent_dir
             self.show_image(img, preview_label)
             self.show_conversion_info(image_type, meta)
         except (FileNotFoundError, ImageProcessingError) as e:
             QMessageBox.critical(self, "Error", f"Failed to load {image_type} image: {e!s}")
             logger.error("Failed to load %s image: %s", image_type, e)
-        except Exception:  # noqa: BLE001 — user-facing catch; QMessageBox reports the error
+        except Exception:  # noqa: BLE001 - user-facing catch; QMessageBox reports the error
             QMessageBox.critical(
                 self,
                 "Error",
@@ -630,7 +736,7 @@ class StyleTransferApp(QWidget):
         content_path, _ = QFileDialog.getOpenFileName(
             self,
             "Open Content Image",
-            "",
+            self._config.last_content_dir,
             f"Image Files ({' '.join('*' + ext for ext in ALLOWED_IMAGE_EXTENSIONS)})",
         )
         if content_path:
@@ -641,7 +747,7 @@ class StyleTransferApp(QWidget):
         style_path, _ = QFileDialog.getOpenFileName(
             self,
             "Open Style Image",
-            "",
+            self._config.last_style_dir,
             f"Image Files ({' '.join('*' + ext for ext in ALLOWED_IMAGE_EXTENSIONS)})",
         )
         if style_path:
@@ -661,14 +767,15 @@ class StyleTransferApp(QWidget):
             QMessageBox.information(
                 self,
                 "Image Conversion",
-                f"Grayscale {image_type} image automatically " f"converted to RGB for processing.",
+                f"Grayscale {image_type} image automatically converted to RGB for processing.",
             )
         elif meta.original_ndim == 3 and meta.original_channels == 4:
             QMessageBox.information(
                 self,
                 "Image Conversion",
                 f"{image_type.title()} image with transparency "
-                f"(alpha channel) detected.\nAlpha channel removed for processing.",
+                f"(alpha channel) detected.\nAlpha channel composited onto a white "
+                f"background for processing.",
             )
 
     def update_intensity(self, value: int) -> None:
@@ -683,8 +790,14 @@ class StyleTransferApp(QWidget):
             self.update_timer.start(self._slider_debounce_ms)
 
     def apply_intensity_blend(self) -> None:
-        """Apply intensity blending to result image."""
+        """Apply the current intensity to the result image."""
         if self.content_image is not None and self.styled_image is not None:
+            method = registry.get_method(self.transfer_method)
+            if "intensity" in method.parameters:
+                # These methods apply the slider value internally, so a
+                # second blend from the original image would double-apply it.
+                self.apply_style_transfer()
+                return
             self.result_image = blend_images(self.content_image, self.styled_image, self.intensity)
             self.show_image(self.result_image, self.result_label)
 
@@ -696,14 +809,19 @@ class StyleTransferApp(QWidget):
         """
         data = self.method_combo.itemData(index)
         if not data:
-            # Header row clicked — ignore
+            # Header row clicked - ignore
+            return
+        try:
+            method = registry.get_method(data)
+        except ValueError:
+            # Unknown method id; leave the current method unchanged.
+            logger.error("Unknown transfer method selected: %s", data)
             return
         self.transfer_method = data
-        method = registry.get_method(self.transfer_method)
 
         # The slider label comes from method metadata: it reads as
         # intensity, severity, or correction strength depending on the method.
-        self.intensity_heading_label.setText(method.slider_label)
+        self.intensity_heading_label.setText(_slider_label_for(data, method.slider_label))
 
         # Methods with requires_reference=False do not use a style image,
         # so the load button is disabled and a note is shown.
@@ -736,26 +854,34 @@ class StyleTransferApp(QWidget):
             try:
                 # For simulators and Daltonizers the style image is unused,
                 # so style_image may be None here.
-                self.styled_image = registry.transfer_cached(
-                    self.transfer_method, self.content_image, self.style_image
-                )
-                self.result_image = blend_images(
-                    self.content_image, self.styled_image, self.intensity
-                )
+                if "intensity" in method.parameters:
+                    # Methods that accept intensity apply it internally.  For
+                    # Daltonizers, 0.0 is the uncorrected simulation and 1.0
+                    # is the fully corrected image.
+                    self.styled_image = registry.transfer_cached(
+                        self.transfer_method,
+                        self.content_image,
+                        self.style_image,
+                        intensity=self.intensity,
+                    )
+                    self.result_image = self.styled_image
+                else:
+                    self.styled_image = registry.transfer_cached(
+                        self.transfer_method, self.content_image, self.style_image
+                    )
+                    self.result_image = blend_images(
+                        self.content_image, self.styled_image, self.intensity
+                    )
                 self.show_image(self.result_image, self.result_label)
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 — user-facing catch; QMessageBox reports the error
+            # User-facing catch; QMessageBox reports the error.
+            except Exception as e:  # noqa: BLE001
                 QMessageBox.critical(self, "Error", f"Failed to apply style transfer: {str(e)}")
-                logger.error(f"Style transfer failed: {e}")
+                logger.error("Style transfer failed: %s", e)
         else:
             if not method.requires_reference:
                 msg = "Please load a content image before applying."
             elif not has_content and not has_style:
-                msg = (
-                    "Please load both a content and a style image "
-                    "before applying style transfer."
-                )
+                msg = "Please load both a content and a style image before applying style transfer."
             elif not has_content:
                 msg = "Please load a content image before applying style transfer."
             else:
@@ -774,17 +900,17 @@ class StyleTransferApp(QWidget):
             label.setText("No image loaded")
 
     def save_result(self) -> None:
-        """Save the result image to file."""
+        """Save the result image using the configured default format."""
         if self.result_image is not None:
             options = QFileDialog.Options()
-            file_types = (
-                "PNG Files (*.png);;JPEG Files (*.jpg);;"
-                "TIFF Files (*.tiff);;BMP Files (*.bmp);;All Files (*.*)"
-            )
-            save_path, _ = QFileDialog.getSaveFileName(
-                self, "Save Result Image", "Untitled", file_types, options=options
+            default_name, file_types = _save_dialog_options(self._config.output_format)
+            save_path, selected_filter = QFileDialog.getSaveFileName(
+                self, "Save Result Image", default_name, file_types, options=options
             )
             if save_path:
+                save_path = _ensure_save_extension(
+                    save_path, selected_filter, self._config.output_format
+                )
                 try:
                     save_image(self.result_image, save_path)
                     QMessageBox.information(
@@ -792,18 +918,38 @@ class StyleTransferApp(QWidget):
                         "Save Image",
                         f"Image successfully saved to: {save_path}",
                     )
-                    logger.info(f"Image saved to: {save_path}")
-                except (
-                    Exception
-                ) as e:  # noqa: BLE001 — user-facing catch; QMessageBox reports the error
+                    logger.info("Image saved to: %s", save_path)
+                # User-facing catch; QMessageBox reports the error.
+                except Exception as e:  # noqa: BLE001
                     QMessageBox.critical(self, "Error", f"Failed to save image: {str(e)}")
-                    logger.error(f"Failed to save image: {e}")
+                    logger.error("Failed to save image: %s", e)
         else:
             QMessageBox.warning(
                 self,
                 "No Image",
                 "No result image to save. Please apply style transfer first.",
             )
+
+    def _sync_config(self) -> None:
+        """Copy runtime preferences back into the configuration object."""
+        self._config.window_width = self.width()
+        self._config.window_height = self.height()
+        self._config.default_method = self.transfer_method
+        self._config.default_intensity = self.intensity
+
+    def save_config(self) -> None:
+        """Persist configuration, logging instead of raising on failure."""
+        self._sync_config()
+        try:
+            self._config.save(self._config_path)
+        except OSError as e:
+            target = self._config_path or ColorCastConfig.get_config_path()
+            logger.warning("Could not save configuration to %s: %s", target, e)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Save configuration when the window closes."""
+        self.save_config()
+        super().closeEvent(event)
 
     def show_comparison(self) -> None:
         """Launch the method comparison dialog for the current content and style images."""
@@ -891,9 +1037,9 @@ class DashboardDialog(QDialog):
         # Row 2: [Error Metric (P)]  [Error Metric (D)]  [Error Metric (T)]
         positions: list[tuple[int, int, str, str]] = [
             (0, 1, "original", "Original"),
-            (1, 0, "protanopia", _DEFICIENCY_LABELS["protanopia"]),
-            (1, 1, "deuteranopia", _DEFICIENCY_LABELS["deuteranopia"]),
-            (1, 2, "tritanopia", _DEFICIENCY_LABELS["tritanopia"]),
+            (1, 0, "protanopia", DEFICIENCY_LABELS["protanopia"]),
+            (1, 1, "deuteranopia", DEFICIENCY_LABELS["deuteranopia"]),
+            (1, 2, "tritanopia", DEFICIENCY_LABELS["tritanopia"]),
             (2, 0, "heatmap_protanopia", "Error Metric (P)"),
             (2, 1, "heatmap_deuteranopia", "Error Metric (D)"),
             (2, 2, "heatmap_tritanopia", "Error Metric (T)"),
@@ -970,7 +1116,7 @@ class DashboardDialog(QDialog):
             nonlocal result, error
             try:
                 result = compute_dashboard(self._content_image, appearance=appearance)
-            except Exception as e:  # noqa: BLE001 — surfaced in the dialog
+            except Exception as e:  # noqa: BLE001 - surfaced in the dialog
                 logger.exception("Dashboard computation failed")
                 error = str(e)
                 result = None
@@ -1007,10 +1153,10 @@ class DashboardDialog(QDialog):
             widget.setPixmap(_array_to_pixmap(array, self._CELL_SIZE, normalize_heatmap=normalize))
 
         _show(result.original, "original")
-        for deficiency in _DEFICIENCIES:
+        for deficiency in DEFICIENCIES:
             _show(result.simulated[deficiency], deficiency)
 
-        # Error-metric heatmaps — renders preferred_metric() as a grayscale
+        # Error-metric heatmaps - renders preferred_metric() as a grayscale
         # hot image
         for key, deficiency in [
             ("heatmap_protanopia", "protanopia"),
@@ -1022,7 +1168,7 @@ class DashboardDialog(QDialog):
                 _show(em.preferred_metric(), key)
                 title_widget = self._title_widgets.get(key)
                 if title_widget is not None:
-                    title_widget.setText(_heatmap_title(deficiency, result.metric_label))
+                    title_widget.setText(heatmap_title(deficiency, result.metric_label))
 
         self._update_summary(result)
         if self._report_button is not None:
@@ -1051,7 +1197,7 @@ class DashboardDialog(QDialog):
 
         try:
             generate_dashboard_report(self._result, save_path, title=title)
-        except Exception as e:  # noqa: BLE001 — user-facing catch
+        except Exception as e:  # noqa: BLE001 - user-facing catch
             logger.exception("Failed to generate dashboard report")
             QMessageBox.critical(self, "Error", f"Failed to save report: {e}")
             return
@@ -1074,6 +1220,7 @@ class CompareMethodsDialog(QDialog):
         self._style_image = style_image
         self._label_widgets: dict[str, QLabel] = {}
         self._results: dict[str, np.ndarray] = {}
+        self._failures: dict[str, str] = {}
 
         self.setWindowTitle("Compare Transfer Methods")
         if parent is not None:
@@ -1093,6 +1240,7 @@ class CompareMethodsDialog(QDialog):
         self._status_label = QLabel("Computing transfers. Please wait...", self)
         self._status_label.setAlignment(QtCore.Qt.AlignCenter)
         self._status_label.setProperty("status", True)
+        self._status_label.setWordWrap(True)
         main_layout.addWidget(self._status_label)
 
         grid = QGridLayout()
@@ -1135,14 +1283,27 @@ class CompareMethodsDialog(QDialog):
                     self._results[method_id] = instance.transfer(
                         self._content_image, self._style_image
                     )
-                except Exception:  # noqa: BLE001 — skip unsupported methods
-                    logger.debug("Skipped method %s in comparison", method_id)
+                except Exception as e:  # noqa: BLE001 - reported in the dialog status
+                    reason = str(e) or type(e).__name__
+                    logger.warning(
+                        "Comparison method %s failed: %s",
+                        method_id,
+                        reason,
+                        exc_info=True,
+                    )
+                    self._failures[method_id] = reason
 
         _run_in_thread(_run, on_done=self._populate_results)
 
     def _populate_results(self) -> None:
         for method_id in self._label_widgets:
-            self._show_one(method_id)
+            reason = self._failures.get(method_id)
+            if reason is not None:
+                widget = self._label_widgets[method_id]
+                widget.setText(f"Failed: {reason}")
+                widget.setToolTip(reason)
+            else:
+                self._show_one(method_id)
         self._on_computation_done()
 
     def _show_one(self, method_id: str) -> None:
@@ -1156,12 +1317,23 @@ class CompareMethodsDialog(QDialog):
     def _on_computation_done(self) -> None:
         done = sum(1 for v in self._results.values() if v is not None)
         total = len(self._label_widgets)
-        self._status_label.setText(f"Done: {done} of {total} methods completed.")
+        if not self._failures:
+            self._status_label.setText(f"Done: {done} of {total} methods completed.")
+            return
+        failure_details = "; ".join(
+            f"{method_id}: {reason}" for method_id, reason in self._failures.items()
+        )
+        self._status_label.setText(
+            f"Done: {done} of {total} methods completed. "
+            f"Failed {len(self._failures)}: {failure_details}"
+        )
 
 
 def main() -> None:
     """Run the ColorCast graphical application."""
     logging.basicConfig(level=logging.INFO)
+    config_path = ColorCastConfig.get_config_path()
+    config = _load_config(config_path)
     app = QApplication([])
     # Fusion keeps chrome (arrows, focus rings, native dialogs) consistent
     # with the stylesheet across platforms.
@@ -1169,6 +1341,6 @@ def main() -> None:
     app.setPalette(_dark_palette())
     app.setStyleSheet(_APP_STYLESHEET)
     _apply_dark_window_chrome()
-    window = StyleTransferApp()
+    window = StyleTransferApp(config, config_path=config_path)
     window.show()
     app.exec()
