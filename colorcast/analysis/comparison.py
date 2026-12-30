@@ -193,11 +193,11 @@ class MethodComparison:
             # Normalize histograms
             hist1_sum = hist1.sum()
             hist2_sum = hist2.sum()
-            hist1 = hist1 / (hist1_sum if hist1_sum > 0 else 1)
-            hist2 = hist2 / (hist2_sum if hist2_sum > 0 else 1)
+            hist1_norm = hist1 / (hist1_sum if hist1_sum > 0 else 1)
+            hist2_norm = hist2 / (hist2_sum if hist2_sum > 0 else 1)
 
             # Compute 1-D Earth Mover's Distance (L1 of cumulative histograms)
-            distance = np.sum(np.abs(np.cumsum(hist1) - np.cumsum(hist2)))
+            distance = np.sum(np.abs(np.cumsum(hist1_norm) - np.cumsum(hist2_norm)))
             distances.append(distance)
 
         return float(np.mean(distances))
