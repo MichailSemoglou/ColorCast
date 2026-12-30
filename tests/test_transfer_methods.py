@@ -121,6 +121,19 @@ class TestMeanStdTransfer:
 
         np.testing.assert_allclose(result, 0.8, atol=1e-6)
 
+    def test_mean_std_near_constant_source_with_textured_reference(self):
+        """Sub-threshold source variance collapses to each reference channel mean."""
+        rng = np.random.default_rng(2)
+        base = np.full((32, 32, 3), 0.4, dtype=np.float32)
+        source = (base + rng.normal(0.0, 1e-7, size=base.shape)).astype(np.float32)
+        reference = rng.random((32, 32, 3), dtype=np.float32)
+
+        result = color_transfer_meanstd(source, reference)
+
+        for channel in range(3):
+            expected = float(np.mean(reference[:, :, channel].astype(np.float64)))
+            np.testing.assert_allclose(result[:, :, channel], expected, atol=1e-6)
+
 
 class TestLutTransfer:
     """Tests for LUT transfer with curves."""

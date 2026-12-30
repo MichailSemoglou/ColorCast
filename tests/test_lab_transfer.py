@@ -2,7 +2,11 @@
 
 import numpy as np
 
-from colorcast.processing.transfer_methods import color_transfer_lab
+from colorcast.processing.transfer_methods import (
+    ZERO_STD_TOLERANCE,
+    color_transfer_lab,
+    meanstd_transfer,
+)
 
 
 class TestLabColorTransfer:
@@ -106,6 +110,27 @@ class TestLabColorTransfer:
         result = color_transfer_lab(source, reference)
 
         np.testing.assert_allclose(result, reference, atol=1e-3)
+
+    def test_meanstd_transfer_collapses_subthreshold_lab_channels(self):
+        """Sub-threshold Lab variation maps to each reference channel mean."""
+        rng = np.random.default_rng(7)
+        source_means = np.array([50.0, 10.0, -10.0], dtype=np.float64)
+        source = source_means + rng.uniform(-1e-7, 1e-7, size=(32, 32, 3))
+        reference = rng.uniform(
+            low=[20.0, -40.0, -40.0],
+            high=[80.0, 40.0, 40.0],
+            size=(32, 32, 3),
+        )
+
+        result = meanstd_transfer(source, reference)
+
+        assert result.dtype == np.float64
+        for channel in range(3):
+            mean = float(np.mean(source[:, :, channel]))
+            std = float(np.std(source[:, :, channel]))
+            assert std <= ZERO_STD_TOLERANCE * max(1.0, abs(mean))
+            expected = float(np.mean(reference[:, :, channel]))
+            np.testing.assert_allclose(result[:, :, channel], expected, atol=1e-12)
 
     def test_extreme_color_values(self):
         """Test with extreme color values (very dark/bright images)."""
