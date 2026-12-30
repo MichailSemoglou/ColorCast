@@ -1,26 +1,60 @@
 # Changelog
 
+## [3.0.0] – 2026-12-30
+
+### Added
+
+- Standardized stimulus set for daltonization efficacy under `scripts/stimuli/`: three synthetic pseudoisochromatic plates calibrated to the simulator’s confusion directions, six CQ100 benchmark photographs under per-image Creative Commons licenses (attribution in `scripts/stimuli/README.md`), and three calibrated scientific visualizations, all pinned by SHA-256 in a `SHA256SUMS.txt` manifest.
+- `scripts/generate_stimuli.py` regenerates the synthetic stimuli deterministically (pinned seed) and writes the manifest; `--check` verifies the committed set on disk.
+- `scripts/daltonization_efficacy.py` rewritten around the stimulus set: per-deficiency improved, worsened, and unchanged pixel counts at a one-JND (1.0 ΔE00) threshold, a confusion-pair metric counting sampled pixel pairs that trichromats separate but dichromats collapse before and after correction, with recovery measured from the same pair masks (`before_mask & ~after_mask`) so pairs the correction newly collapses never mask recovery or produce a negative rate, the report printing the recovered-pair count next to the bounded rate, and per-category pooling. `evaluate_method` accepts any `(image, deficiency) -> image` callable so third-party daltonization methods can be scored on the same set as a reference benchmark.
+- `notebooks/daltonization_efficacy.ipynb` reproduces the headline efficacy table.
+- 26 test functions (32 collected cases) in `tests/test_daltonization_efficacy.py` covering plate calibration, metric known answers, evaluation determinism, the on-disk manifest, and a drift guard that keeps the reproduction notebook’s committed output identical to the harness report.
+- The GUI automatically saves the configuration when the window closes, persisting the default method, default intensity, and window size.
+- The GUI remembers the last content and style directories used for image loading, stores them in `ColorCastConfig`, and starts file dialogs in those directories.
+
+### Changed
+
+- The efficacy ratio now defines the post-correction error as `E(original, simulated(corrected))`, the standard fidelity reference in the daltonization literature, replacing the previous `E(corrected, simulated(corrected))`, and random-noise stimuli are retired in favor of the standardized set.
+- Optional dependencies are split into extras: Matplotlib moved to `analysis` with lazy visualization imports, PyQt5 moved to `gui`, and the `dev` extra carries the test toolchain.
+- `colorcast transfer` accepts `--alpha` and forwards `intensity` to methods that declare it, and batch processing defaults to every supported image format.
+- `ColorCastConfig` drops `enable_parallel` and `custom_methods`, and `max_image_dimension` defaults to `None`.
+- `daltonize` and `apply_daltonization` treat `intensity=0` as the uncorrected simulated baseline.
+- `StyleTransferCache` keys hash the image shape, dtype, and full pixel contents.
+- `apply_curve(values, "contrast")` now applies a linear contrast stretch around a 0.5 midpoint with clipping to `[0, 1]`, replacing the previous gamma-0.8 brightening curve; the `lut_contrast` transfer method uses the updated behavior.
+
+### Fixed
+
+- Batch processing no longer crashes with `ZeroDivisionError` when the content directory matches no files, a nonexistent content directory raises a clear `FileNotFoundError`, and the final progress callback reports processed files per its documented contract.
+- The CLI validates `--shadow-threshold`, `--highlight-threshold` ([0, 1], NaN rejected), and `--workers` (>= 1) at parse time, and routine `OSError` failures while writing output now produce a clean message instead of “unexpected internal error”.
+- `ImageProcessingError` path sanitization now masks shallow paths such as `/etc/passwd` or `C:\f.png`; before, only longer paths were partially masked.
+- `ColorCastConfig.save()` writes atomically, and `load()` documents the `json.JSONDecodeError` raised for malformed files.
+- `load_image_with_meta` clamps resized dimensions so extreme aspect ratios no longer produce a zero-size dimension, corrupt files and decompression bombs surface as the documented `ImageLoadError`/`ValidationError`, and `save_image` rounds instead of truncating when converting to uint8.
+- Input validation guards: `validate_and_resize_images` rejects zero-area arrays, `color_transfer_lab` and `gpu_lab_transfer` reject NaN alpha, `selective_color_transfer` rejects inverted or out-of-range thresholds, `blend_images` rejects NaN intensity, `StyleTransferCache` rejects `max_size < 1`, and `TransferMethodRegistry.register` raises on duplicate method ids.
+- Analysis guards: `apply_daltonization` validates the error-map shape against the image, `summarize_error_map` rejects empty inputs, `DashboardResult.metric_label` raises a clear `ValueError` on empty error maps, and the comparison metrics (`compute_psnr`, `compute_ssim`, `compute_color_distance`, `compute_histogram_distance`) normalize inputs with `normalize_to_float32` instead of silently computing wrong values on integer dtypes.
+- `visualize_method_comparison` raises a clear `ValueError` for an empty image dict, and the comparison layout no longer leaves empty axes when histograms are hidden.
+- The GUI alpha-channel notice now describes the actual compositing onto a white background, and the method combo honors `ColorCastConfig.default_method` at startup, including the initial slider heading and style-button state.
+- Test suite repairs: the property-based tests generate contract-conformant [0, 1] inputs with assertions that can actually fail (several were mathematically vacuous), the entry-point smoke tests skip when the package is not installed, and the unreliable wall-clock micro-benchmarks are skipped consistently.
+
 ## [2.6.0] – 2026-08-05
 
 ### Added
 
 - Perceptually uniform appearance-space abstraction in `colorcast/analysis/appearance.py` with two backends: **CIELAB** (legacy, D65) and **ICtCp** (ITU-R BT.2100, HDR-aware, ΔE scaled ×720). The `AppearanceSpace` protocol exposes `from_rgb(rgb)` and `delta_E(a, b)` methods.
-- `ErrorMap` carries two new optional fields — `appearance_delta` (per-pixel ΔE) and `appearance_delta_name` (space identifier) — populated when an `AppearanceSpace` is passed to `get_error_map()`.
+- `ErrorMap` carries two new optional fields, `appearance_delta` (per-pixel ΔE) and `appearance_delta_name` (space identifier), populated when an `AppearanceSpace` is passed to `get_error_map()`.
 - `get_error_map()` accepts an optional keyword `appearance=` parameter for computing appearance-based ΔE alongside the existing Euclidean and CIEDE2000 metrics.
 - `compute_dashboard()` accepts an `appearance=` keyword and ranks deficiencies by the appearance metric when available; `_summarize` prefers `appearance_delta` over `chroma_error_dE00` over `chroma_error`.
 - New CLI subcommand: `colorcast dashboard IMAGE [-o OUTPUT] [--appearance {cielab,ictcp}]` generates a full-resolution CVD accessibility report.
-- GUI Dashboard dialog gained a "ΔE metric" dropdown (CIELAB / ICtCp) in the bottom button bar; changing it re-triggers computation.
+- GUI Dashboard dialog gained a “ΔE metric” dropdown (CIELAB / ICtCp) in the bottom button bar; changing it re-triggers computation.
 - `make_appearance_space(name)` factory function centralizes appearance-space creation by name; CLI and GUI now route through it, eliminating duplicated selection logic and brittle combobox-index coupling.
 - `ErrorMap.preferred_metric()` method encapsulates the metric-priority rule (appearance_delta > chroma_error_dE00 > chroma_error), so dashboard summaries no longer encode this domain judgment directly.
 - Consolidated `srgb_to_linear` gamma-decoding utility into `colorcast/utils/color_utils.py`, removing duplicate implementations from `appearance.py` and `simulation.py`.
 - `AppearanceSpace` ABC docstring now documents thread-safety requirements for concurrent `delta_E` calls on shared instances; JND threshold comment restored in `dashboard.py:136` explaining why 1.0 ΔE ≈ one just-noticeable-difference for both CIEDE2000 and ΔE_ITP.
-- Report filename and title now include the ΔE metric label (e.g. ``dashboard_report_ictcp.png``, ``"CVD Accessibility Dashboard – ICtCp"``), derived from ``DashboardResult.metric_label``.
+- Report filename and title now include the ΔE metric label (e.g. `dashboard_report_ictcp.png`, `"CVD Accessibility Dashboard – ICtCp"`), derived from `DashboardResult.metric_label`.
 
 ### Changed
 
 - `CIELABSpace` default metric changed from `cie76` to `ciede2000` for better perceptual uniformity.
 - Replaced the QDarkStyle dependency with a custom QSS stylesheet and redesigned the GUI with a dark canvas (#171717), white pill buttons, hairline borders (#3d3d3d), and no drop shadows.
-- README test metrics updated: 378 passing, 1 skipped (up from 361 in v2.5.0).
 
 ## [2.5.0] – 2026-08-02
 
@@ -34,8 +68,8 @@
 - CVD accessibility dashboard in `colorcast/analysis/dashboard.py` (`compute_dashboard`, `DashboardResult`, `generate_dashboard_report`) for comparing all three deficiencies at once, plus `_DEFICIENCIES` and `_DEFICIENCY_LABELS` constants.
 - PyPI publish GitHub Actions workflow (`.github/workflows/publish.yml`) triggered on release publish.
 - `.github/dependabot.yml` for automated dependency update PRs.
-- `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, `.github/ISSUE_TEMPLATE/feature_request.md` — GitHub community templates.
-- `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md` — community health files.
+- `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, `.github/ISSUE_TEMPLATE/feature_request.md`: GitHub community templates.
+- `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`: community health files.
 - Citing section and CI status badge in `README.md`.
 
 ### Changed
@@ -48,9 +82,9 @@
 - `.gitignore` excludes image files (`*.png`, `*.jpg`, etc.) except `imgs/`; `MANIFEST.in` drops `requirements.txt`/`requirements-dev.txt`, includes `SECURITY.md`, and grafts `imgs/`.
 - `main()` classifies `ValueError`, `FileNotFoundError`, `ValidationError`, and `ImageProcessingError` as exit code 2; unexpected exceptions exit with code 3. Tracebacks go to stderr and only when `--verbose` is set.
 - `--intensity` in the CLI now rejects values outside `[0, 1]` with a clear argparse error, using `validate_float_parameter` behind a custom type validator.
-- `process_pairs` and `process_single` in `batch.py` now catch `FileNotFoundError` and `OSError` alongside `ImageLoadError`, so missing files are classified as image load errors rather than "unexpected error."
+- `process_pairs` and `process_single` in `batch.py` now catch `FileNotFoundError` and `OSError` alongside `ImageLoadError`, so missing files are classified as image load errors rather than “unexpected error.”
 - `apply_daltonization` extracted `_compute_chromaticity_weight` and `_restore_luminance` helpers, cutting the function from ~135 to ~45 lines.
-- `colorcast/__init__.py` re-exports `ColorBlindSimulator`, `daltonize`, `get_error_map`, `ErrorMap`, and `MethodComparison`; module docstring deletes banned vocabulary ("advanced", "sophisticated") and adds mentions of colour-blindness simulation and Daltonization.
+- `colorcast/__init__.py` re-exports `ColorBlindSimulator`, `daltonize`, `get_error_map`, `ErrorMap`, and `MethodComparison`; module docstring deletes banned vocabulary (“advanced”, “sophisticated”) and adds mentions of color-blindness simulation and Daltonization.
 - Version string centralized in `colorcast/_version.py`; `__init__.py`, `docs/conf.py`, and `__main__.py` import from it. `pyproject.toml` declares `dynamic = ["version"]` and reads the value from `_version.py` via `[tool.setuptools.dynamic]`, eliminating the duplicated version string.
 - `_get_image_dimensions()` reads image dimensions from PIL headers before `imread` allocates the full array, rejecting oversized images before decoding; a 200 MB byte-level file-size cap guards against decompression bombs.
 - `StyleTransferCache.get_or_compute` stores a copy of computed values so cached results are immutable snapshots; callers can no longer corrupt the cache by mutating a returned array in place.
@@ -63,7 +97,6 @@
 - All CLI functions in `__main__.py` now have return type annotations (`-> None` or `-> argparse.Namespace`); error `print()` calls route to `stderr`.
 - Remaining broad `except Exception` blocks (`gui.py:235`, `gui.py:353`, `gui.py:401`, `__main__.py:362`, `comparison.py:174`) now carry `# noqa: BLE001` with a one-line justification, matching the convention in `batch.py`.
 - `validate_and_resize_images` return annotation tightened from bare `tuple` to `tuple[np.ndarray, np.ndarray]` (`colorcast/processing/transfer_methods.py:47`).
-- README test metrics updated to match current suite output: 75% coverage, 361 passed, 1 skipped.
 
 ### Fixed
 
@@ -82,11 +115,11 @@
 
 ### Removed
 
-- Dead GPU branch in `gpu_histogram_matching`: the CuPy-available path copied data GPU→CPU per channel, matched histograms with scikit-image, then copied CPU→GPU — strictly slower than the CPU fallback.
+- Dead GPU branch in `gpu_histogram_matching`: the CuPy-available path copied data GPU→CPU per channel, matched histograms with scikit-image, then copied CPU→GPU, which is strictly slower than the CPU fallback.
 - `ColorCastConfig.cache_size`: unused field that accepted values silently and never affected any runtime behavior.
 - Module-level `warnings.warn` in `gpu_transfer.py` that fired on every import even for users with no GPU.
-- `requirements.txt` and `requirements-dev.txt` — all dependencies are now declared in `pyproject.toml` `[project.optional-dependencies]`.
-- `colorcast.py` and `colorcast/utils/validators.py` — legacy standalone module and validation shim.
+- `requirements.txt` and `requirements-dev.txt`: all dependencies are now declared in `pyproject.toml` `[project.optional-dependencies]`.
+- `colorcast.py` and `colorcast/utils/validators.py`: legacy standalone module and validation shim.
 
 ## [2.4.2] – 2026-07-27
 
@@ -105,10 +138,10 @@
 ### Fixed
 
 - `gpu_mean_std_transfer` divided by 255 and multiplied by 255 in the GPU branch despite the [0, 1] float input contract documented for the function and followed by the CPU fallback, producing silently wrong output when CuPy was available. The GPU branch now matches the [0, 1] contract.
-- `selective_color_transfer` documented continuous blending masks ("0.0 to 1.0 for smooth blending at boundaries") but produced hard binary masks via `.astype(float)` on boolean arrays, leaving visible seams at shadow and highlight thresholds. Replaced with smoothstep feathered masks over a `\u00b1 0.05` luminance band.
+- `selective_color_transfer` documented continuous blending masks (“0.0 to 1.0 for smooth blending at boundaries”) but produced hard binary masks via `.astype(float)` on boolean arrays, leaving visible seams at shadow and highlight thresholds. Replaced with smoothstep feathered masks over a `\u00b1 0.05` luminance band.
 - `StyleTransferCache` was not thread-safe (plain int counters and compound `OrderedDict` read-modify-write operations), though documented for use with the threaded batch path. Added a `threading.Lock` around all cache mutations.
 - `validate_file_path` used `str.startswith` to check base-directory containment, admitting `/data-leaks` when the base was `/data`. Replaced with `Path.relative_to` in a try/except block.
-- `_compute_hash` hashed the full image bytes on every cache get and set, making the LRU path slower than the transfer it was meant to cache for large images. Now hashes shape, dtype, strides, and a downsampled fingerprint instead.
+- `_compute_hash` hashed the full image bytes on every cache get and set, making the LRU path slower than the transfer it was meant to cache for large images. It now hashes the image shape, dtype, and full contiguous pixel contents.
 - `enable_parallel` was a dead configuration field; it is now wired into `BatchProcessor` (caps `max_workers` to 1 when false).
 - `MethodComparison.compute_histogram_distance` divided by `hist.sum()` without guarding zero, producing NaN metrics on empty or degenerate channels. Both histograms now guard the divisor.
 - `visualize_method_comparison` in `colorcast/analysis/visualization.py` raised `UnboundLocalError` when called with a custom `figsize` because the `n_rows` variable was assigned only inside the `if figsize is None:` branch. `n_rows` is now computed before that branch.
@@ -132,7 +165,7 @@
 ### Fixed
 
 - `MethodComparison.find_best_method` returned the worst method for distance metrics (`color_distance`, `histogram_distance`) because `rank_methods` defaulted to `ascending=False`. Metric direction is now inferred automatically from a module-level mapping; the `ascending` parameter defaults to `None` (infer from the metric).
-- `MethodComparison.compute_histogram_distance` documented Earth Mover's Distance but computed L1 distance between normalized histograms, saturating at 2.0 for any non-overlapping pair. Replaced with 1-D EMD (`|cumsum(hist1) - cumsum(hist2)|`).
+- `MethodComparison.compute_histogram_distance` documented Earth Mover’s Distance but computed L1 distance between normalized histograms, saturating at 2.0 for any non-overlapping pair. Replaced with 1-D EMD (`|cumsum(hist1) - cumsum(hist2)|`).
 - `MethodComparison.compare_methods` computed baseline `color_distance` as `d(source, reference)` instead of zero, and the baseline row could appear in rankings and `find_best_method`. Baseline `color_distance` is now zero; baseline is excluded from ranking.
 - `MethodComparison.compare_methods` had no per-method exception handling; one failing method aborted the whole comparison. Failures are now recorded with NaN metrics and an `_error` field, and excluded from ranking.
 - `MethodComparison.generate_comparison_report` header and rule widths mismatched (75 vs 60). Both now use a single `rule_width` value.
@@ -240,5 +273,3 @@ v2.1.1 · released July 2026 · MIT
 ### Changed
 
 - Renamed public transfer functions: `histogram_matching` to `match_histograms_multichannel`, `mean_std_transfer` to `color_transfer_meanstd`, and `lab_transfer` to `color_transfer_lab`.
-
-v2.0.0 · released February 2026 · MIT
